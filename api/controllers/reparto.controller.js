@@ -40,6 +40,17 @@ exports.ventasDisponibles = async (req, res) => {
   }
 };
 
+// ?ventas=1,2,3 -> productos y cajas por tipo a cargar.
+exports.resumenCarga = async (req, res) => {
+  try {
+    const ids = String(req.query.ventas || "").split(",").filter(Boolean);
+    const data = await Reparto.resumenCarga(req.empresaId, ids);
+    res.json({ data });
+  } catch (err) {
+    fail(res, err, "resumenCarga");
+  }
+};
+
 exports.create = async (req, res) => {
   try {
     const id = await Reparto.create(req.empresaId, req.body || {}, usuarioDe(req));

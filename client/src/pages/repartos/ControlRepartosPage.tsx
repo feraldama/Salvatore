@@ -3,6 +3,8 @@ import Swal from "sweetalert2";
 import {
   ArrowLeftIcon,
   ArrowPathIcon,
+  ArrowsRightLeftIcon,
+  MagnifyingGlassIcon,
   MinusIcon,
   PlusIcon,
   TruckIcon,
@@ -21,15 +23,24 @@ import {
   confirmarSalida,
   confirmarRecepcion,
   getVentasDisponibles,
+  getResumenCarga,
   salidaDirecta,
   type Reparto,
   type RepartoDetalle,
   type VentaDisponible,
 } from "../../services/reparto.service";
-import { getChoferes, getChoferesDeVehiculo, type Chofer } from "../../services/flota.service";
+import {
+  getChoferes,
+  getChoferesDeVehiculo,
+  getVehiculosActivos,
+  type Chofer,
+  type VehiculoFlota,
+} from "../../services/flota.service";
+import { updateEnvioVehiculo } from "../../services/venta.service";
 import { formatFecha, formatFechaHora, formatMiles } from "../../utils/utils";
 import { labelTipoCaja } from "../../utils/tiposCaja";
 import { hoyISO, sumarDias } from "./fechas";
+import { imprimirHojaDeCarga } from "./hojaDeCarga";
 
 // Pantalla del RUTEADOR (pensada para tablet): controla la SALIDA y la
 // RECEPCIÓN de los vehículos, contando las cajas retornables por tipo. La
@@ -71,6 +82,14 @@ const nombreChofer = (c: Chofer) => `${c.nombre} ${c.apellido ?? ""}`.trim();
 // Una venta pendiente vendida hace más de DIAS_ATRASO días se resalta.
 const DIAS_ATRASO = 2;
 
+type ResumenCarga = Awaited<ReturnType<typeof getResumenCarga>>;
+type Grupo = { clave: string; cliente: string; ventas: VentaDisponible[] };
+
+const casillaCls = (estado: "si" | "no" | "algunas") =>
+  `h-8 w-8 shrink-0 rounded-lg border-2 flex items-center justify-center text-xl font-bold ${
+    estado === "no" ? "border-border" : "border-brand-600 bg-brand-600 text-white"
+  }`;
+
 function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
   const limiteAtraso = sumarDias(hoyISO(), -DIAS_ATRASO);
   const [ventas, setVentas] = useState<VentaDisponible[]>([]);
@@ -78,33 +97,34 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<number | null>(null);
   const [sel, setSel] = useState<Set<number>>(() => new Set());
+  const [busqueda, setBusqueda] = useState("");
   const [choferes, setChoferes] = useState<Chofer[]>([]);
+  const [vehiculosFlota, setVehiculosFlota] = useState<VehiculoFlota[]>([]);
   // Choferes asignados a cada vehículo en Flota (se propone el primero activo)
   // y el que eligió el ruteador, por vehículo.
   const [asignadosDe, setAsignadosDe] = useState<Record<number, string[]>>({});
   const [choferDe, setChoferDe] = useState<Record<number, string>>({});
+  const [resumen, setResumen] = useState<ResumenCarga | null>(null);
+  const [verProductos, setVerProductos] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  const cargar = useCallback(
-    async (silencioso = false) => {
-      if (!silencioso) setLoading(true);
-      setError(null);
-      try {
-        // Todas las pendientes: las viejas de antes de los repartos se
-        // cerraron con scripts/cerrar_envios_pendientes.js.
-        const data = await getVentasDisponibles({});
-        setVentas(data);
-        // Lo marcado que ya salió (otra tablet) o cambió de vehículo se desmarca.
-        const ids = new Set(data.map((v) => v.venta_id));
-        setSel((prev) => new Set([...prev].filter((id) => ids.has(id))));
-      } catch (e) {
-        setError(msg(e, "Error al obtener las ventas de envío"));
-      } finally {
-        setLoading(false);
-      }
-    },
-    [],
-  );
+  const cargar = useCallback(async (silencioso = false) => {
+    if (!silencioso) setLoading(true);
+    setError(null);
+    try {
+      // Todas las pendientes: las viejas de antes de los repartos se
+      // cerraron con scripts/cerrar_envios_pendientes.js.
+      const data = await getVentasDisponibles({});
+      setVentas(data);
+      // Lo marcado que ya salió (otra tablet) o cambió de vehículo se desmarca.
+      const ids = new Set(data.map((v) => v.venta_id));
+      setSel((prev) => new Set([...prev].filter((id) => ids.has(id))));
+    } catch (e) {
+      setError(msg(e, "Error al obtener las ventas de envío"));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (saving) return;
@@ -117,17 +137,21 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
     getChoferes()
       .then((cs) => setChoferes(cs.filter((c) => c.estado !== "I")))
       .catch(() => setChoferes([]));
+    getVehiculosActivos()
+      .then(setVehiculosFlota)
+      .catch(() => setVehiculosFlota([]));
   }, []);
 
   const vehiculos = useMemo(() => {
-    const m = new Map<number, { id: number; chapa: string; n: number }>();
+    const m = new Map<number, { id: number; chapa: string; n: number; atrasadas: number }>();
     for (const v of ventas) {
-      const x = m.get(v.vehiculo_id) ?? { id: v.vehiculo_id, chapa: v.vehiculo_chapa, n: 0 };
+      const x = m.get(v.vehiculo_id) ?? { id: v.vehiculo_id, chapa: v.vehiculo_chapa, n: 0, atrasadas: 0 };
       x.n++;
+      if (String(v.venta_fecha).slice(0, 10) < limiteAtraso) x.atrasadas++;
       m.set(v.vehiculo_id, x);
     }
     return [...m.values()].sort((a, b) => a.chapa.localeCompare(b.chapa));
-  }, [ventas]);
+  }, [ventas, limiteAtraso]);
 
   const actual = vehiculos.find((v) => v.id === tab) ?? vehiculos[0] ?? null;
   const ventasTab = useMemo(
@@ -136,7 +160,50 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
   );
   const marcadas = ventasTab.filter((v) => sel.has(v.venta_id));
   const cajasMarcadas = marcadas.reduce((a, v) => a + v.cajas, 0);
-  const todas = ventasTab.length > 0 && marcadas.length === ventasTab.length;
+
+  // Búsqueda por cliente o N° de venta; "Marcar todas" actúa sobre lo visible.
+  const visibles = useMemo(() => {
+    const q = busqueda.trim().toLowerCase();
+    if (!q) return ventasTab;
+    return ventasTab.filter(
+      (v) => String(v.venta_id).includes(q) || (v.cliente ?? "").toLowerCase().includes(q),
+    );
+  }, [ventasTab, busqueda]);
+  const todas = visibles.length > 0 && visibles.every((v) => sel.has(v.venta_id));
+
+  // Agrupadas por cliente (alfabético): se cargan juntas.
+  const grupos = useMemo(() => {
+    const m = new Map<string, Grupo>();
+    for (const v of visibles) {
+      const clave = v.cliente_id != null ? `c${v.cliente_id}` : `v${v.venta_id}`;
+      const g = m.get(clave) ?? { clave, cliente: v.cliente ?? "Sin cliente", ventas: [] };
+      g.ventas.push(v);
+      m.set(clave, g);
+    }
+    return [...m.values()].sort((a, b) => a.cliente.localeCompare(b.cliente));
+  }, [visibles]);
+
+  // Resumen de carga de lo marcado (productos y cajas por tipo), en vivo.
+  const claveMarcadas = marcadas
+    .map((v) => v.venta_id)
+    .sort((a, b) => a - b)
+    .join(",");
+  useEffect(() => {
+    if (!claveMarcadas) {
+      setResumen(null);
+      return;
+    }
+    let vigente = true;
+    const t = window.setTimeout(() => {
+      getResumenCarga(claveMarcadas.split(",").map(Number))
+        .then((r) => vigente && setResumen(r))
+        .catch(() => vigente && setResumen(null));
+    }, 300);
+    return () => {
+      vigente = false;
+      window.clearTimeout(t);
+    };
+  }, [claveMarcadas]);
 
   // Trae los choferes asignados al vehículo la primera vez que se abre la pestaña.
   useEffect(() => {
@@ -149,27 +216,52 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
 
   // Solo vale un chofer activo (los inactivos no están en la lista).
   const activo = (id: string) => choferes.find((c) => c.usuario_id.trim() === id.trim());
+  const asignados = actual ? asignadosDe[actual.id] : undefined;
   const elegido = actual ? choferDe[actual.id] : undefined;
-  const propuesto = actual ? (asignadosDe[actual.id] ?? []).find((id) => activo(id)) : undefined;
+  const propuesto = (asignados ?? []).find((id) => activo(id));
   const chofer = activo(elegido ?? propuesto ?? "");
   const choferId = chofer?.usuario_id ?? "";
+  const sinChoferEnFlota = asignados !== undefined && choferes.length > 0 && !propuesto;
 
-  const toggle = (id: number) =>
+  const marcar = (ids: number[], valor: boolean) =>
     setSel((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  const toggleTodas = () =>
-    setSel((prev) => {
-      const next = new Set(prev);
-      for (const v of ventasTab) {
-        if (todas) next.delete(v.venta_id);
-        else next.add(v.venta_id);
+      for (const id of ids) {
+        if (valor) next.add(id);
+        else next.delete(id);
       }
       return next;
     });
+  const toggle = (id: number) => marcar([id], !sel.has(id));
+
+  const mover = async (v: VentaDisponible) => {
+    const otros = vehiculosFlota.filter((x) => x.id !== v.vehiculo_id);
+    if (!otros.length) {
+      Swal.fire("Sin otros vehículos", "No hay otro vehículo activo en Flota.", "info");
+      return;
+    }
+    const r = await Swal.fire({
+      title: `Pasar la venta #${v.venta_id} a otro vehículo`,
+      text: v.cliente ?? undefined,
+      input: "select",
+      inputOptions: Object.fromEntries(otros.map((x) => [String(x.id), x.chapa])),
+      inputPlaceholder: "Elija el vehículo",
+      showCancelButton: true,
+      confirmButtonText: "Pasar",
+      cancelButtonText: "Cancelar",
+      inputValidator: (val) => (val ? undefined : "Elija el vehículo"),
+    });
+    if (!r.isConfirmed) return;
+    try {
+      const res = await updateEnvioVehiculo(v.venta_id, Number(r.value));
+      marcar([v.venta_id], false);
+      Swal.fire({ icon: "success", title: `Pasada a ${res.chapa}`, timer: 1500, showConfirmButton: false });
+      cargar(true);
+    } catch (e) {
+      Swal.fire("No se pudo pasar", msg(e, "Error al cambiar el vehículo"), "error");
+      cargar(true);
+    }
+  };
 
   const confirmar = async () => {
     if (!actual || !marcadas.length) return;
@@ -192,13 +284,19 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
         venta_ids: marcadas.map((v) => v.venta_id),
       });
       setSel(new Set());
-      await Swal.fire({
+      setBusqueda("");
+      // La hoja de carga queda lista para el chofer.
+      const det = await getReparto(id).catch(() => null);
+      const r = await Swal.fire({
         icon: "success",
         title: "Salida confirmada",
         text: `Reparto #${id}. Al volver, aparece en "Llegan (recepción)".`,
-        timer: 2500,
-        showConfirmButton: false,
+        showConfirmButton: Boolean(det),
+        confirmButtonText: "Imprimir hoja de carga",
+        showCancelButton: true,
+        cancelButtonText: "Listo",
       });
+      if (r.isConfirmed && det) imprimirHojaDeCarga(det);
     } catch (e) {
       Swal.fire("No se pudo confirmar", msg(e, "Error al confirmar la salida"), "error");
     } finally {
@@ -208,6 +306,56 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
 
   const filtroCls =
     "h-12 w-full text-base bg-surface border border-border rounded-xl px-3 text-text focus:outline-none focus:ring-2 focus:ring-brand-600/30";
+
+  const filaVenta = (v: VentaDisponible, conCliente: boolean) => {
+    const marcada = sel.has(v.venta_id);
+    const atrasada = String(v.venta_fecha).slice(0, 10) < limiteAtraso;
+    return (
+      <div key={v.venta_id} className="flex items-stretch gap-2">
+        <button
+          type="button"
+          onClick={() => toggle(v.venta_id)}
+          aria-pressed={marcada}
+          className={`flex-1 min-w-0 text-left rounded-xl border-2 bg-surface p-3 flex items-center gap-4 cursor-pointer ${
+            marcada ? "border-brand-600 bg-brand-50" : atrasada ? "border-warning-500" : "border-border"
+          }`}
+        >
+          <span className={casillaCls(marcada ? "si" : "no")} aria-hidden>
+            {marcada ? "✓" : ""}
+          </span>
+          <span className="flex-1 min-w-0">
+            {conCliente && (
+              <span className="block text-lg font-semibold text-text truncate">{v.cliente ?? "Sin cliente"}</span>
+            )}
+            <span className={`block text-base ${conCliente ? "text-text-muted" : "text-text"}`}>
+              Venta #{v.venta_id} · {formatFecha(v.venta_fecha)} · Gs. {formatMiles(v.venta_total)}
+              {atrasada && (
+                <span className="ml-2 rounded-md bg-warning-50 px-2 py-0.5 text-sm font-semibold text-warning-700">
+                  Atrasada
+                </span>
+              )}
+            </span>
+          </span>
+          <span className="text-right shrink-0">
+            <span className="block text-2xl font-bold text-text">{formatMiles(v.cajas)}</span>
+            <span className="block text-sm text-text-muted">caja(s)</span>
+          </span>
+        </button>
+        {puedeEditar && (
+          <button
+            type="button"
+            onClick={() => mover(v)}
+            aria-label={`Pasar la venta ${v.venta_id} a otro vehículo`}
+            title="Pasar a otro vehículo"
+            className="w-14 shrink-0 rounded-xl border border-border bg-surface flex flex-col items-center justify-center text-text-muted active:bg-surface-sunken cursor-pointer"
+          >
+            <ArrowsRightLeftIcon className="h-6 w-6" />
+            <span className="text-xs">Mover</span>
+          </button>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-4 pb-28">
@@ -224,15 +372,18 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
         <>
           <div role="tablist" className="flex gap-2 overflow-x-auto pb-1">
             {vehiculos.map((v) => {
-              const activo = v.id === actual.id;
+              const esActual = v.id === actual.id;
               return (
                 <button
                   key={v.id}
                   role="tab"
-                  aria-selected={activo}
-                  onClick={() => setTab(v.id)}
+                  aria-selected={esActual}
+                  onClick={() => {
+                    setTab(v.id);
+                    setBusqueda("");
+                  }}
                   className={`shrink-0 flex items-center gap-2 rounded-xl border-2 px-4 py-3 text-lg font-bold cursor-pointer ${
-                    activo
+                    esActual
                       ? "border-brand-600 bg-brand-50 text-brand-700"
                       : "border-border bg-surface text-text-muted"
                   }`}
@@ -241,18 +392,26 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
                   {v.chapa}
                   <span
                     className={`rounded-full px-2 py-0.5 text-sm ${
-                      activo ? "bg-brand-600 text-white" : "bg-surface-sunken text-text-muted"
+                      esActual ? "bg-brand-600 text-white" : "bg-surface-sunken text-text-muted"
                     }`}
                   >
                     {v.n}
                   </span>
+                  {v.atrasadas > 0 && (
+                    <span
+                      className="rounded-full bg-warning-50 px-2 py-0.5 text-sm text-warning-700"
+                      title="Ventas atrasadas"
+                    >
+                      {v.atrasadas} atras.
+                    </span>
+                  )}
                 </button>
               );
             })}
           </div>
 
-          <div className="flex flex-wrap items-end gap-3">
-            <label className="block flex-1 min-w-56">
+          <div>
+            <label className="block">
               <span className="block text-sm text-text-muted mb-1">Chofer</span>
               <select
                 value={choferId}
@@ -267,58 +426,120 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
                 ))}
               </select>
             </label>
+            {sinChoferEnFlota && (
+              <p className="mt-1 text-sm text-warning-700">
+                Este vehículo no tiene un chofer activo asignado en Flota: elíjalo de la lista.
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 min-w-56">
+              <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-text-muted" />
+              <input
+                value={busqueda}
+                onChange={(e) => setBusqueda(e.target.value)}
+                placeholder="Buscar cliente o N° de venta"
+                aria-label="Buscar cliente o número de venta"
+                className={`${filtroCls} pl-10`}
+              />
+            </div>
             <button
               type="button"
-              onClick={toggleTodas}
-              className="h-12 px-4 rounded-xl border border-border bg-surface text-base font-semibold text-text cursor-pointer"
+              onClick={() => marcar(visibles.map((v) => v.venta_id), !todas)}
+              disabled={!visibles.length}
+              className="h-12 px-4 rounded-xl border border-border bg-surface text-base font-semibold text-text cursor-pointer disabled:opacity-50"
             >
-              {todas ? "Desmarcar todas" : "Marcar todas"}
+              {todas ? "Desmarcar todas" : busqueda.trim() ? "Marcar las encontradas" : "Marcar todas"}
             </button>
           </div>
+
+          {marcadas.length > 0 && (
+            <section className="rounded-xl border border-border bg-surface p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-lg font-semibold text-text">Para cargar</h2>
+                {resumen && resumen.productos.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setVerProductos((x) => !x)}
+                    className="text-base font-semibold text-brand-700 cursor-pointer"
+                  >
+                    {verProductos ? "Ocultar productos" : `Ver productos (${resumen.productos.length})`}
+                  </button>
+                )}
+              </div>
+              {!resumen ? (
+                <p className="mt-2 text-text-muted">Calculando…</p>
+              ) : (
+                <>
+                  {resumen.cajas.length ? (
+                    <div className="mt-3 grid grid-cols-2 md:grid-cols-4 gap-2">
+                      {resumen.cajas.map((c) => (
+                        <div key={c.tipo_caja} className="rounded-lg bg-surface-sunken p-2">
+                          <div className="text-sm text-text-muted">{labelTipoCaja(c.tipo_caja)}</div>
+                          <div className="text-2xl font-bold text-text">{formatMiles(c.cajas)}</div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="mt-2 text-text-muted">Sin cajas retornables.</p>
+                  )}
+                  {verProductos && (
+                    <div className="mt-3 divide-y divide-border border-t border-border">
+                      {resumen.productos.map((p) => (
+                        <div key={p.producto_id} className="flex items-center justify-between gap-3 py-2 text-base">
+                          <span className="text-text">{p.producto_nombre}</span>
+                          <span className="font-semibold text-text whitespace-nowrap">
+                            {p.cajas ? `${formatMiles(p.cajas)} caja(s)` : ""}
+                            {p.cajas && p.unidades ? " + " : ""}
+                            {p.unidades ? `${formatMiles(p.unidades)} unid.` : ""}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </section>
+          )}
 
           <p className="text-base text-text-muted">
             Marque las ventas que salen en este viaje. Las que no marque quedan pendientes para el próximo.
           </p>
-          <div className="space-y-2">
-            {ventasTab.map((v) => {
-              const marcada = sel.has(v.venta_id);
-              return (
-                <button
-                  key={v.venta_id}
-                  type="button"
-                  onClick={() => toggle(v.venta_id)}
-                  aria-pressed={marcada}
-                  className={`w-full text-left rounded-xl border-2 bg-surface p-3 flex items-center gap-4 cursor-pointer ${
-                    marcada ? "border-brand-600 bg-brand-50" : "border-border"
-                  }`}
-                >
-                  <span
-                    className={`h-8 w-8 shrink-0 rounded-lg border-2 flex items-center justify-center text-xl font-bold ${
-                      marcada ? "border-brand-600 bg-brand-600 text-white" : "border-border"
-                    }`}
-                    aria-hidden
-                  >
-                    {marcada ? "✓" : ""}
-                  </span>
-                  <span className="flex-1 min-w-0">
-                    <span className="block text-lg font-semibold text-text truncate">{v.cliente ?? "Sin cliente"}</span>
-                    <span className="block text-base text-text-muted">
-                      Venta #{v.venta_id} · {formatFecha(v.venta_fecha)} · Gs. {formatMiles(v.venta_total)}
-                      {String(v.venta_fecha).slice(0, 10) < limiteAtraso && (
-                        <span className="ml-2 rounded-md bg-warning-50 px-2 py-0.5 text-sm font-semibold text-warning-700">
-                          Atrasada
+          {!grupos.length ? (
+            <p className="text-text-muted">Sin resultados.</p>
+          ) : (
+            <div className="space-y-3">
+              {grupos.map((g) => {
+                if (g.ventas.length === 1) return filaVenta(g.ventas[0], true);
+                const n = g.ventas.filter((v) => sel.has(v.venta_id)).length;
+                const estado = n === 0 ? "no" : n === g.ventas.length ? "si" : "algunas";
+                const ids = g.ventas.map((v) => v.venta_id);
+                return (
+                  <div key={g.clave} className="rounded-xl border border-border bg-surface-sunken p-2 space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => marcar(ids, estado !== "si")}
+                      aria-pressed={estado === "si"}
+                      className="w-full text-left flex items-center gap-4 px-1 py-1 cursor-pointer"
+                    >
+                      <span className={casillaCls(estado)} aria-hidden>
+                        {estado === "si" ? "✓" : estado === "algunas" ? "–" : ""}
+                      </span>
+                      <span className="flex-1 min-w-0">
+                        <span className="block text-lg font-semibold text-text truncate">{g.cliente}</span>
+                        <span className="block text-sm text-text-muted">
+                          {g.ventas.length} ventas · {formatMiles(g.ventas.reduce((a, v) => a + v.cajas, 0))} caja(s)
+                          · toque para marcarlas todas
                         </span>
-                      )}
-                    </span>
-                  </span>
-                  <span className="text-right shrink-0">
-                    <span className="block text-2xl font-bold text-text">{formatMiles(v.cajas)}</span>
-                    <span className="block text-sm text-text-muted">caja(s)</span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+                      </span>
+                    </button>
+                    {g.ventas.map((v) => filaVenta(v, false))}
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           <div className="fixed inset-x-0 bottom-0 z-10 border-t border-border bg-surface/95 p-3 backdrop-blur">
             <div className="max-w-5xl mx-auto">

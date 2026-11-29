@@ -23,6 +23,7 @@ const cobro = (accion) => verificarPermiso("CORREGIRCOBROENVIO", accion);
 router.get("/", leer, reparto.list);
 // El ruteador también las lee: arma sus pestañas por vehículo con ellas.
 router.get("/ventas-disponibles", leer, reparto.ventasDisponibles);
+router.get("/carga", leer, reparto.resumenCarga);
 router.get("/:id", leer, reparto.getById);
 
 // Oficina: armado

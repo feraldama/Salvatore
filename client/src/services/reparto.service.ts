@@ -90,6 +90,7 @@ export interface VentaDisponible {
   venta_id: number;
   venta_fecha: string;
   venta_total: number;
+  cliente_id: number | null;
   cliente: string | null;
   vehiculo_id: number;
   vehiculo_chapa: string;
@@ -177,6 +178,18 @@ export const quitarVenta = async (id: number, ventaId: number) => {
     await api.delete(`/repartos/${id}/ventas/${ventaId}`);
   } catch (error) {
     throw fail(error, "Error al quitar la venta");
+  }
+};
+
+// Tablet: productos y cajas por tipo de las ventas marcadas (antes de salir).
+export const getResumenCarga = async (
+  ventaIds: number[],
+): Promise<{ productos: RepartoProducto[]; cajas: { tipo_caja: string; cajas: number }[] }> => {
+  try {
+    const res = await api.get("/repartos/carga", { params: { ventas: ventaIds.join(",") } });
+    return res.data.data;
+  } catch (error) {
+    throw fail(error, "Error al calcular la carga");
   }
 };
 

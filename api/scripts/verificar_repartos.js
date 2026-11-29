@@ -288,6 +288,19 @@ const db = require("../config/db");
       await expectErr(R.salidaDirecta(EMP, { vehiculo_id: v1, venta_ids: [ven4] }, "rut"), 409);
     });
 
+    await t("resumen de carga de las ventas marcadas: productos y cajas por tipo", async () => {
+      const vx = await mkVenta([[pA, 2, "C"], [pA, 4, "U"], [pB, 1, "C"], [pC, 3, "C"]]);
+      const vy = await mkVenta([[pA, 1, "C"]]);
+      await expectErr(R.resumenCarga(EMP, []), 400, /al menos una venta/);
+      const r = await R.resumenCarga(EMP, [vx, vy, vx]);
+      assert.deepStrictEqual(r.cajas.map((c) => [c.tipo_caja, c.cajas]), [["710_ROJO", 1], ["COCA", 3]]);
+      const a = r.productos.find((p) => p.producto_id === pA);
+      assert.deepStrictEqual([a.cajas, a.unidades], [3, 4]);
+      assert.strictEqual(r.productos.find((p) => p.producto_id === pC).cajas, 3);
+      // Otra empresa no ve esas ventas.
+      assert.deepStrictEqual(await R.resumenCarga(2, [vx]), { productos: [], cajas: [] });
+    });
+
     console.log("Cierre de envíos pendientes viejos (fecha de corte)");
     await t("cierre: simula por defecto, cierra solo pendientes sin reparto anteriores al corte", async () => {
       // Fechas muy viejas: el corte no alcanza a ninguna venta real.
@@ -604,6 +617,7 @@ const db = require("../config/db");
         assert.strictEqual((await pasaPermiso("get", "/", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("get", "/:id", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("get", "/ventas-disponibles", u)).pasa, true);
+        assert.strictEqual((await pasaPermiso("get", "/carga", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/salida-directa", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/:id/salida", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/:id/recepcion", u)).pasa, true);
@@ -627,6 +641,7 @@ const db = require("../config/db");
         assert.strictEqual((await pasaPermiso("post", "/", user("consulta"))).status, 403);
         assert.strictEqual((await pasaPermiso("post", "/salida-directa", user("consulta"))).status, 403);
         assert.strictEqual((await pasaPermiso("get", "/ventas-disponibles", user("nada"))).status, 403);
+        assert.strictEqual((await pasaPermiso("get", "/carga", user("nada"))).status, 403);
         assert.strictEqual((await pasaPermiso("get", "/", user("nada"))).status, 403);
         assert.strictEqual((await pasaPermiso("get", "/", undefined)).status, 401);
       });

@@ -415,6 +415,7 @@ const Reparto = {
     }
     const [rows] = await db.promise().query(
       `SELECT v.VentaId AS venta_id, v.VentaFecha AS venta_fecha, v.Total AS venta_total,
+              v.ClienteId AS cliente_id,
               NULLIF(TRIM(COALESCE(c.ClienteNombre, '') || ' ' || COALESCE(c.ClienteApellido, '')), '') AS cliente,
               e.vehiculo_id, fv.chapa AS vehiculo_chapa,
               (SELECT COALESCE(SUM(vp.VentaProductoCantidad), 0)
@@ -433,6 +434,41 @@ const Reparto = {
       params
     );
     return rows;
+  },
+
+  // Lo que hay que cargar para un grupo de ventas (las que el ruteador va
+  // marcando en la tablet, antes de que exista el reparto): productos y cajas
+  // retornables por tipo, con el mismo criterio que la hoja de carga.
+  resumenCarga: async (empresaId, ventaIds) => {
+    const ids = idsDeVentas(ventaIds);
+    const pe = db.promise();
+    const params = [ids, Number(empresaId)];
+    const [productos] = await pe.query(
+      `SELECT p.ProductoId AS producto_id, p.ProductoCodigo AS producto_codigo,
+              p.ProductoNombre AS producto_nombre, p.ProductoTipoCaja AS tipo_caja,
+              SUM(CASE WHEN vp.VentaProductoUnitario = 'C' THEN vp.VentaProductoCantidad ELSE 0 END)::int AS cajas,
+              SUM(CASE WHEN vp.VentaProductoUnitario = 'C' THEN 0 ELSE vp.VentaProductoCantidad END)::int AS unidades
+         FROM ventaproducto vp
+         JOIN venta v ON v.VentaId = vp.VentaId
+         JOIN producto p ON p.ProductoId = vp.ProductoId
+        WHERE vp.VentaId = ANY(?::int[]) AND v.EmpresaId = ?
+        GROUP BY p.ProductoId, p.ProductoCodigo, p.ProductoNombre, p.ProductoTipoCaja
+        ORDER BY p.ProductoNombre`,
+      params
+    );
+    const [cajas] = await pe.query(
+      `SELECT p.ProductoTipoCaja AS tipo_caja, SUM(vp.VentaProductoCantidad)::int AS cajas
+         FROM ventaproducto vp
+         JOIN venta v ON v.VentaId = vp.VentaId
+         JOIN producto p ON p.ProductoId = vp.ProductoId
+        WHERE vp.VentaId = ANY(?::int[]) AND v.EmpresaId = ?
+          AND vp.VentaProductoUnitario = 'C'
+          AND p.ProductoTipoCaja IS NOT NULL
+        GROUP BY p.ProductoTipoCaja
+        ORDER BY p.ProductoTipoCaja`,
+      params
+    );
+    return { productos, cajas };
   },
 
   create: async (empresaId, data, usuarioId) =>
