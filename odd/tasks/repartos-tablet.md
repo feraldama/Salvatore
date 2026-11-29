@@ -15,13 +15,15 @@ Branch: feat/repartos-tablet · Delivery: ask-on-risk · Test runner: `node api/
 ## Tasks
 
 - [x] T0 — S0 salida directa · inline · 67231dc
-- [ ] T1 — S2 script de cierre + tablet sin filtro por defecto, atrasadas resaltadas · inline
-- [ ] T2 — S1 resumen de carga (endpoint) + imprimir hoja de carga tras salir · inline
-- [ ] T3 — S3,S4,S5,S6 tablet: mover de vehículo, agrupar, buscar, aviso chofer · inline
-- [ ] T4 — S7 cobros en la recepción · inline
-- [ ] T5 — manual actualizado · inline
+- [x] T1 — S2 script de cierre + tablet sin filtro por defecto, atrasadas resaltadas · inline · 88d384d
+- [x] T2 — S1 resumen de carga (endpoint) + imprimir hoja de carga tras salir · inline · a35e4e2
+- [x] T3 — S3,S4,S5,S6 tablet: mover de vehículo, agrupar, buscar, aviso chofer · inline · a35e4e2 (same component as T2, one commit)
+- [x] T4 — S7 cobros en la recepción · inline · a5b9125
+- [x] T5 — manual actualizado · inline · c35e2ab
 
 ## Log
 
 - L1 (2026-11-29, user): "haz todos, ahora para desarrollo la fecha de corte vaoms a dejar 27/11/2026, luego en producción veoms que fecha dejamos" (refers to the 7 proposed improvements: resumen de carga/hoja de carga, cerrar pendientes viejos, mover de vehículo, agrupar por cliente, buscador, choferes, rendición de cobros).
 - L2: route decision — all inline (one coherent tablet page + small backend; no writer trigger). Cut date interpreted as: sales dated before 27/11/2026 are closed; 27/11 onward stay pending. S7 ruteador perfil does not get CORREGIRCOBROENVIO automatically (business decision for the client; one checkbox in Perfiles).
+- L3 (2026-11-29, evidence): `node scripts/verificar_repartos.js` 36 OK / 0 FALLA (new: salida directa x2, permisos /carga y /salida-directa, cierre por fecha de corte, resumen de carga, cobro por venta en el detalle). Client `tsc -b` + eslint clean. End-to-end on a disposable copy of today's dump (dropped after): grouping (5 multi-sale clients), Para cargar, search "Sin resultados", Mover to another vehicle, salida + hoja de carga popup, recepción cobro + rendición, correction refreshes rendición keeping crate count. Dev DB `salvatore`: cut applied, 3035 envíos closed (sales before 2026-11-27); 113 remain pending.
+- L4: pending for production — choose cut date and run `node scripts/cerrar_envios_pendientes.js <aaaa-mm-dd>` (simulate) then `--aplicar` on the server; decide whether RUTEADOR gets CORREGIRCOBROENVIO. Push/PR not done (user decision).
