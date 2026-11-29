@@ -132,6 +132,17 @@ const PAGOS_ENVIO_SQL = `
      AND CAST(substring(RegistroDiarioCajaDetalle from 'N°:\\s*([0-9]+)') AS INTEGER) = ?
    ORDER BY RegistroDiarioCajaId`;
 
+// Igual que PAGOS_ENVIO_SQL pero para varias ventas a la vez (con su id).
+const PAGOS_ENVIO_POR_VENTAS_SQL = `
+  SELECT x.venta_id, x.grupo, x.monto
+    FROM (SELECT CAST(substring(RegistroDiarioCajaDetalle from 'N°:\\s*([0-9]+)') AS INTEGER) AS venta_id,
+                 TipoGastoGrupoId AS grupo, RegistroDiarioCajaMonto AS monto
+            FROM registrodiariocaja
+           WHERE TipoGastoId = 2
+             AND TipoGastoGrupoId IN (7, 8, 9, 10)
+             AND NOT (RegistroDiarioCajaDetalle LIKE 'Cobro Crédito%')) x
+   WHERE x.venta_id = ANY(?::int[])`;
+
 const montosVacios = () => ({ efectivo: 0, pos: 0, voucher: 0, transferencia: 0 });
 
 function sumarPorMetodo(rows) {
@@ -353,6 +364,21 @@ const Reparto = {
         ORDER BY venta_id`,
       [reparto.id, reparto.id]
     );
+
+    // Cobro de cada venta por forma de pago (rendición del chofer en la
+    // recepción): mismo criterio que getPagosEnvio, en una sola consulta.
+    if (ventas.length) {
+      const [pagos] = await pe.query(PAGOS_ENVIO_POR_VENTAS_SQL, [
+        ventas.map((v) => Number(v.venta_id)),
+      ]);
+      const porVenta = new Map();
+      for (const p of pagos) {
+        const k = Number(p.venta_id);
+        if (!porVenta.has(k)) porVenta.set(k, []);
+        porVenta.get(k).push(p);
+      }
+      for (const v of ventas) v.cobro = sumarPorMetodo(porVenta.get(Number(v.venta_id)) || []);
+    }
 
     const [productos] = await pe.query(
       `SELECT p.ProductoId AS producto_id, p.ProductoCodigo AS producto_codigo,

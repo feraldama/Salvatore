@@ -4,6 +4,7 @@ import {
   ArrowLeftIcon,
   ArrowPathIcon,
   ArrowsRightLeftIcon,
+  BanknotesIcon,
   MagnifyingGlassIcon,
   MinusIcon,
   PlusIcon,
@@ -25,6 +26,9 @@ import {
   getVentasDisponibles,
   getResumenCarga,
   salidaDirecta,
+  METODOS_PAGO_ENVIO,
+  type MetodoPagoEnvio,
+  type MontosPagoEnvio,
   type Reparto,
   type RepartoDetalle,
   type VentaDisponible,
@@ -41,6 +45,7 @@ import { formatFecha, formatFechaHora, formatMiles } from "../../utils/utils";
 import { labelTipoCaja } from "../../utils/tiposCaja";
 import { hoyISO, sumarDias } from "./fechas";
 import { imprimirHojaDeCarga } from "./hojaDeCarga";
+import { CorregirCobroModal } from "./RepartosPage";
 
 // Pantalla del RUTEADOR (pensada para tablet): controla la SALIDA y la
 // RECEPCIÓN de los vehículos, contando las cajas retornables por tipo. La
@@ -634,7 +639,29 @@ function DetalleSalida({ det, onHecho }: { det: RepartoDetalle; onHecho: () => v
 }
 
 // ── Detalle: recepción ─────────────────────────────────────────────────────
-function DetalleRecepcion({ det, onHecho }: { det: RepartoDetalle; onHecho: () => void }) {
+const LABEL_METODO: Record<MetodoPagoEnvio, string> = Object.fromEntries(
+  METODOS_PAGO_ENVIO.map((m) => [m.key, m.label]),
+) as Record<MetodoPagoEnvio, string>;
+
+// "Efectivo 100.000 · Transferencia 150.000" (solo las formas con monto).
+const textoCobro = (c?: MontosPagoEnvio) => {
+  const partes = METODOS_PAGO_ENVIO.filter((m) => (c?.[m.key] ?? 0) > 0).map(
+    (m) => `${m.label} ${formatMiles(c![m.key])}`,
+  );
+  return partes.length ? partes.join(" · ") : "Sin cobro registrado";
+};
+
+function DetalleRecepcion({
+  det,
+  onHecho,
+  onRecargar,
+}: {
+  det: RepartoDetalle;
+  onHecho: () => void;
+  onRecargar: () => void;
+}) {
+  const puedeCorregirCobro = usePermiso("CORREGIRCOBROENVIO", "editar");
+  const [cobroVentaId, setCobroVentaId] = useState<number | null>(null);
   // Arranca vacío: el ruteador tiene que contar, no aceptar lo esperado.
   const [recibidas, setRecibidas] = useState<Record<string, number | "">>(() =>
     Object.fromEntries(det.cajas.map((c) => [c.tipo_caja, ""])),
@@ -661,6 +688,17 @@ function DetalleRecepcion({ det, onHecho }: { det: RepartoDetalle; onHecho: () =
   );
   const obsObligatoria = hayDiferencia || noEntregadas.size > 0;
   const obsFaltante = obsObligatoria && !observacion.trim();
+  // Lo cobrado de las ventas entregadas: el efectivo lo trae el chofer.
+  const rendicion = det.ventas
+    .filter((v) => !v.no_entregada && !noEntregadas.has(v.venta_id))
+    .reduce<MontosPagoEnvio>(
+      (a, v) => {
+        for (const m of METODOS_PAGO_ENVIO) a[m.key] += v.cobro?.[m.key] ?? 0;
+        return a;
+      },
+      { efectivo: 0, pos: 0, voucher: 0, transferencia: 0 },
+    );
+
   const motivoObs = [
     hayDiferencia && "hay diferencias",
     noEntregadas.size > 0 && "hay ventas no entregadas",
@@ -791,7 +829,19 @@ function DetalleRecepcion({ det, onHecho }: { det: RepartoDetalle; onHecho: () =
                   <div className="text-base text-text-muted">
                     Venta #{v.venta_id} · Gs. {formatMiles(v.venta_total)}
                   </div>
+                  <div className={`text-base ${noEntregada ? "text-text-muted line-through" : "text-text"}`}>
+                    {textoCobro(v.cobro)}
+                  </div>
                 </div>
+                {puedeCorregirCobro && !noEntregada && (
+                  <button
+                    type="button"
+                    onClick={() => setCobroVentaId(v.venta_id)}
+                    className="h-14 px-4 rounded-xl border border-border bg-surface text-base font-semibold text-text inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <BanknotesIcon className="h-6 w-6" /> Forma de pago
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => toggleEntrega(v.venta_id)}
@@ -808,6 +858,26 @@ function DetalleRecepcion({ det, onHecho }: { det: RepartoDetalle; onHecho: () =
             );
           })}
         </div>
+      </section>
+      <section className="rounded-xl border-2 border-brand-600 bg-surface p-4">
+        <h2 className="text-lg font-semibold text-text">Rendición del chofer</h2>
+        <div className="mt-1 text-base text-text-muted">Efectivo que tiene que entregar (ventas entregadas)</div>
+        <div className="text-4xl font-bold text-text">Gs. {formatMiles(rendicion.efectivo)}</div>
+        {(["pos", "voucher", "transferencia"] as MetodoPagoEnvio[]).some((m) => rendicion[m] > 0) && (
+          <div className="mt-2 text-base text-text-muted">
+            No los trae en mano:{" "}
+            {(["pos", "voucher", "transferencia"] as MetodoPagoEnvio[])
+              .filter((m) => rendicion[m] > 0)
+              .map((m) => `${LABEL_METODO[m]} ${formatMiles(rendicion[m])}`)
+              .join(" · ")}
+          </div>
+        )}
+        <p className="mt-2 text-sm text-text-muted">
+          Si un cliente pagó distinto de lo cargado (p. ej. transfirió lo que iba a pagar en efectivo),
+          {puedeCorregirCobro
+            ? " corríjalo con «Forma de pago» en la venta."
+            : " avise a un cajero para que corrija la forma de pago."}
+        </p>
       </section>
       <section>
         <label className="block text-lg font-semibold text-text mb-2">
@@ -833,6 +903,17 @@ function DetalleRecepcion({ det, onHecho }: { det: RepartoDetalle; onHecho: () =
       >
         {faltanCargar ? "Cargue todas las cajas recibidas" : obsFaltante ? "Escriba la observación" : "Confirmar recepción"}
       </Button>
+      {cobroVentaId != null && (
+        <CorregirCobroModal
+          repartoId={det.id}
+          ventaId={cobroVentaId}
+          onClose={() => setCobroVentaId(null)}
+          onGuardado={() => {
+            setCobroVentaId(null);
+            onRecargar();
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -903,7 +984,11 @@ export default function ControlRepartosPage() {
         ) : esSalida ? (
           <DetalleSalida det={det} onHecho={() => setDet(null)} />
         ) : det.estado === "EN_RUTA" ? (
-          <DetalleRecepcion det={det} onHecho={() => setDet(null)} />
+          <DetalleRecepcion
+            det={det}
+            onHecho={() => setDet(null)}
+            onRecargar={() => getReparto(det.id).then(setDet).catch(() => undefined)}
+          />
         ) : (
           <p className="text-text-muted">Este reparto ya está {det.estado.toLowerCase()}.</p>
         )}

@@ -63,6 +63,8 @@ export interface RepartoVenta {
   envio_estado: string | null;
   /** Volvió sin entregar en la recepción (quedó libre para otro reparto). */
   no_entregada: boolean;
+  /** Lo cobrado por forma de pago (movimientos de caja de la venta). */
+  cobro?: MontosPagoEnvio;
 }
 
 export interface RepartoProducto {

@@ -529,6 +529,13 @@ const db = require("../config/db");
       );
       assert.deepStrictEqual(p.correcciones, []);
     });
+    await t("detalle del reparto: cobro por forma de pago de cada venta (para la rendición)", async () => {
+      const g = await R.getById(EMP, rid);
+      const v = g.ventas.find((x) => x.venta_id === ven1);
+      assert.deepStrictEqual(v.cobro, { efectivo: 100000, pos: 0, voucher: 0, transferencia: 150000 });
+      const otra = g.ventas.find((x) => x.venta_id === ven2);
+      assert.deepStrictEqual(otra.cobro, { efectivo: 0, pos: 0, voucher: 0, transferencia: 0 });
+    });
     await t("cobro de envío: validaciones", async () => {
       await expectErr(R.corregirPagosEnvio(EMP, rid, ven1, "caj", { efectivo: 0, pos: 0, voucher: 0, transferencia: 200000 }), 400, /250\.000/);
       await expectErr(R.corregirPagosEnvio(EMP, rid, ven1, "caj", { efectivo: -1, transferencia: 250001 }), 400, /inválido/);

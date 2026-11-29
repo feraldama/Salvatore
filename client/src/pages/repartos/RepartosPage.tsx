@@ -378,7 +378,7 @@ function DiferenciaCajas({ r }: { r: Reparto }) {
 // Corrección de la forma de pago de una venta de envío: el cajero redistribuye
 // lo cobrado (p. ej. el efectivo a cobrar al entregar terminó siendo
 // transferencia). El total no cambia; cada corrección queda registrada.
-function CorregirCobroModal({
+export function CorregirCobroModal({
   repartoId,
   ventaId,
   onClose,
