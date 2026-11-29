@@ -185,6 +185,106 @@ async function enTransaccion(fn) {
   }
 }
 
+// ── Pasos compartidos (dentro de una transacción) ─────────────────────────
+// Los usan tanto el armado en oficina (crear -> asignar -> salida, en tres
+// llamadas) como la salida directa de la tablet (los tres juntos).
+
+async function insertarReparto(conn, empresaId, data, usuarioId) {
+  // Los repartos son solo de la distribuidora (EmpresaTipo 'D').
+  const [emp] = await conn.query(
+    `SELECT EmpresaTipo AS tipo FROM empresa WHERE EmpresaId = ?`,
+    [Number(empresaId)]
+  );
+  if (!emp.length || emp[0].tipo !== "D") {
+    throw negocio(400, "Los repartos son solo de la distribuidora");
+  }
+  if (!data.vehiculo_id) throw negocio(400, "Seleccione el vehículo");
+  await validarVehiculo(conn, data.vehiculo_id);
+  const choferId = await resolverUsuarioId(conn, data.chofer_id);
+  const [rows] = await conn.query(
+    `INSERT INTO reparto (empresa_id, fecha, vehiculo_id, chofer_id, observacion, creado_por)
+     VALUES (?, COALESCE(?::date, CURRENT_DATE), ?, ?, ?, ?)
+     RETURNING id`,
+    [
+      Number(empresaId),
+      data.fecha || null,
+      Number(data.vehiculo_id),
+      choferId,
+      data.observacion?.trim() || null,
+      usuarioId != null ? String(usuarioId).trim() : null,
+    ]
+  );
+  return rows[0].id;
+}
+
+function idsDeVentas(ventaIds) {
+  const ids = [
+    ...new Set(
+      (Array.isArray(ventaIds) ? ventaIds : [])
+        .map((v) => Math.round(Number(v)))
+        .filter((v) => v > 0)
+    ),
+  ];
+  if (!ids.length) throw negocio(400, "Seleccione al menos una venta");
+  return ids;
+}
+
+// Asigna ventas al reparto r (ya bloqueado). Solo toma las que siguen
+// PENDIENTE, sin reparto y de la misma empresa; si alguna no califica se
+// rechaza todo. Con soloDelVehiculo, además tienen que estar asignadas a ese
+// vehículo desde la venta (salida directa por pestaña de vehículo).
+async function asignarEn(conn, empresaId, r, ids, { soloDelVehiculo = false } = {}) {
+  const [res] = await conn.query(
+    `UPDATE venta_envio e
+        SET reparto_id = ?, vehiculo_id = ?
+       FROM venta v
+      WHERE v.VentaId = e.venta_id
+        AND v.EmpresaId = ?
+        AND e.venta_id = ANY(?::int[])
+        AND e.estado = 'PENDIENTE'
+        AND e.reparto_id IS NULL${soloDelVehiculo ? " AND e.vehiculo_id = ?" : ""}`,
+    [r.id, r.vehiculo_id, Number(empresaId), ids, ...(soloDelVehiculo ? [r.vehiculo_id] : [])]
+  );
+  if (res.affectedRows !== ids.length) {
+    throw negocio(
+      409,
+      soloDelVehiculo
+        ? "Alguna de las ventas ya no está disponible (salió en otro reparto, ya no está pendiente o la pasaron a otro vehículo). Actualice la lista."
+        : "Alguna de las ventas ya no está disponible (asignada a otro reparto o ya no está pendiente). Actualice la lista."
+    );
+  }
+  return ids.length;
+}
+
+// Confirma la salida del reparto r (ya bloqueado, en ARMADO): congela las
+// cajas por tipo y pasa las ventas a EN_RUTA con el chofer del reparto.
+async function salidaEn(conn, r, usuarioId) {
+  const [cnt] = await conn.query(
+    `SELECT COUNT(*)::int AS n FROM venta_envio WHERE reparto_id = ?`,
+    [r.id]
+  );
+  if (!cnt[0].n) throw negocio(400, "El reparto no tiene ventas asignadas");
+
+  const [cajas] = await conn.query(CAJAS_CALCULADAS_SQL, [r.id]);
+  await conn.query(`DELETE FROM reparto_caja WHERE reparto_id = ?`, [r.id]);
+  for (const c of cajas) {
+    await conn.query(
+      `INSERT INTO reparto_caja (reparto_id, tipo_caja, cajas_salida) VALUES (?, ?, ?)`,
+      [r.id, c.tipo_caja, c.cajas]
+    );
+  }
+  await conn.query(
+    `UPDATE reparto SET estado = 'EN_RUTA', salida_en = now(), salida_por = ?
+      WHERE id = ?`,
+    [usuarioId != null ? String(usuarioId).trim() : null, r.id]
+  );
+  await conn.query(
+    `UPDATE venta_envio SET estado = 'EN_RUTA', chofer_id = COALESCE(?, chofer_id)
+      WHERE reparto_id = ?`,
+    [r.chofer_id, r.id]
+  );
+}
+
 const Reparto = {
   ESTADOS,
 
@@ -336,33 +436,7 @@ const Reparto = {
   },
 
   create: async (empresaId, data, usuarioId) =>
-    enTransaccion(async (conn) => {
-      // Los repartos son solo de la distribuidora (EmpresaTipo 'D').
-      const [emp] = await conn.query(
-        `SELECT EmpresaTipo AS tipo FROM empresa WHERE EmpresaId = ?`,
-        [Number(empresaId)]
-      );
-      if (!emp.length || emp[0].tipo !== "D") {
-        throw negocio(400, "Los repartos son solo de la distribuidora");
-      }
-      if (!data.vehiculo_id) throw negocio(400, "Seleccione el vehículo");
-      await validarVehiculo(conn, data.vehiculo_id);
-      const choferId = await resolverUsuarioId(conn, data.chofer_id);
-      const [rows] = await conn.query(
-        `INSERT INTO reparto (empresa_id, fecha, vehiculo_id, chofer_id, observacion, creado_por)
-         VALUES (?, COALESCE(?::date, CURRENT_DATE), ?, ?, ?, ?)
-         RETURNING id`,
-        [
-          Number(empresaId),
-          data.fecha || null,
-          Number(data.vehiculo_id),
-          choferId,
-          data.observacion?.trim() || null,
-          usuarioId != null ? String(usuarioId).trim() : null,
-        ]
-      );
-      return rows[0].id;
-    }),
+    enTransaccion((conn) => insertarReparto(conn, empresaId, data, usuarioId)),
 
   // Solo en ARMADO. Si cambia el vehículo, se propaga a sus ventas para que
   // venta_envio siga diciendo en qué móvil sale cada una.
@@ -405,38 +479,13 @@ const Reparto = {
       ]);
     }),
 
-  // Asigna ventas al reparto (ARMADO). Solo toma las que siguen PENDIENTE,
-  // sin reparto y de la misma empresa; si alguna no califica se rechaza todo
-  // para que la oficina no crea que cargó algo que no entró.
+  // Asigna ventas al reparto (ARMADO), todo o nada (ver asignarEn): así la
+  // oficina no cree que cargó algo que no entró.
   asignarVentas: async (empresaId, id, ventaIds) =>
     enTransaccion(async (conn) => {
-      const ids = [
-        ...new Set(
-          (Array.isArray(ventaIds) ? ventaIds : [])
-            .map((v) => Math.round(Number(v)))
-            .filter((v) => v > 0)
-        ),
-      ];
-      if (!ids.length) throw negocio(400, "Seleccione al menos una venta");
+      const ids = idsDeVentas(ventaIds);
       const r = await lockReparto(conn, empresaId, id, ["ARMADO"]);
-      const [res] = await conn.query(
-        `UPDATE venta_envio e
-            SET reparto_id = ?, vehiculo_id = ?
-           FROM venta v
-          WHERE v.VentaId = e.venta_id
-            AND v.EmpresaId = ?
-            AND e.venta_id = ANY(?::int[])
-            AND e.estado = 'PENDIENTE'
-            AND e.reparto_id IS NULL`,
-        [r.id, r.vehiculo_id, Number(empresaId), ids]
-      );
-      if (res.affectedRows !== ids.length) {
-        throw negocio(
-          409,
-          "Alguna de las ventas ya no está disponible (asignada a otro reparto o ya no está pendiente). Actualice la lista."
-        );
-      }
-      return ids.length;
+      return asignarEn(conn, empresaId, r, ids);
     }),
 
   quitarVenta: async (empresaId, id, ventaId) =>
@@ -450,35 +499,25 @@ const Reparto = {
       if (!res.affectedRows) throw negocio(404, "La venta no está en este reparto");
     }),
 
-  // Ruteador: confirma la salida. Congela las cajas por tipo y pasa las
-  // ventas a EN_RUTA con el chofer del reparto.
+  // Ruteador: confirma la salida de un reparto armado en oficina.
   confirmarSalida: async (empresaId, id, usuarioId) =>
     enTransaccion(async (conn) => {
       const r = await lockReparto(conn, empresaId, id, ["ARMADO"]);
-      const [cnt] = await conn.query(
-        `SELECT COUNT(*)::int AS n FROM venta_envio WHERE reparto_id = ?`,
-        [r.id]
-      );
-      if (!cnt[0].n) throw negocio(400, "El reparto no tiene ventas asignadas");
+      await salidaEn(conn, r, usuarioId);
+    }),
 
-      const [cajas] = await conn.query(CAJAS_CALCULADAS_SQL, [r.id]);
-      await conn.query(`DELETE FROM reparto_caja WHERE reparto_id = ?`, [r.id]);
-      for (const c of cajas) {
-        await conn.query(
-          `INSERT INTO reparto_caja (reparto_id, tipo_caja, cajas_salida) VALUES (?, ?, ?)`,
-          [r.id, c.tipo_caja, c.cajas]
-        );
-      }
-      await conn.query(
-        `UPDATE reparto SET estado = 'EN_RUTA', salida_en = now(), salida_por = ?
-          WHERE id = ?`,
-        [usuarioId != null ? String(usuarioId).trim() : null, r.id]
-      );
-      await conn.query(
-        `UPDATE venta_envio SET estado = 'EN_RUTA', chofer_id = COALESCE(?, chofer_id)
-          WHERE reparto_id = ?`,
-        [r.chofer_id, r.id]
-      );
+  // Ruteador (tablet, pestaña por vehículo): en un solo paso crea el reparto
+  // con las ventas marcadas, que ya venían asignadas a ese vehículo desde la
+  // venta, y confirma la salida. Si algo falla no queda nada creado.
+  salidaDirecta: async (empresaId, data, usuarioId) =>
+    enTransaccion(async (conn) => {
+      if (!data.vehiculo_id) throw negocio(400, "Seleccione el vehículo");
+      const ids = idsDeVentas(data.venta_ids);
+      const id = await insertarReparto(conn, empresaId, data, usuarioId);
+      const r = await lockReparto(conn, empresaId, id, ["ARMADO"]);
+      await asignarEn(conn, empresaId, r, ids, { soloDelVehiculo: true });
+      await salidaEn(conn, r, usuarioId);
+      return id;
     }),
 
   // Ruteador: registra las cajas recibidas por tipo y las ventas que volvieron

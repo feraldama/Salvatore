@@ -241,6 +241,53 @@ const db = require("../config/db");
       assert(est.every((e) => e.estado === "EN_RUTA"));
     });
 
+    console.log("Salida directa desde la tablet (pestañas por vehículo)");
+    const ven4 = await mkVenta([[pA, 2, "C"], [pC, 1, "C"]]);
+    const ven5 = await mkVenta([[pB, 3, "C"]]);
+    const ven6 = await mkVenta([[pA, 1, "C"]]);
+    const vOtro = (await q("SELECT id FROM flota_vehiculo WHERE activo AND id <> ? ORDER BY id LIMIT 1", [v1]))[0]?.id;
+    if (vOtro) await q("UPDATE venta_envio SET vehiculo_id=? WHERE venta_id=?", [vOtro, ven6]);
+    const chofer = (await q("SELECT TRIM(usuarioid) AS id FROM usuario ORDER BY usuarioid LIMIT 1"))[0].id;
+    const cuentaRepartos = async () => (await q("SELECT COUNT(*)::int AS n FROM reparto"))[0].n;
+    await t("salida directa: validaciones, todo o nada", async () => {
+      const antes = await cuentaRepartos();
+      await expectErr(R.salidaDirecta(EMP, { venta_ids: [ven4] }, "rut"), 400, /vehículo/);
+      await expectErr(R.salidaDirecta(EMP, { vehiculo_id: v1, venta_ids: [] }, "rut"), 400, /al menos una venta/);
+      await expectErr(R.salidaDirecta(EMP, { vehiculo_id: v1, venta_ids: [ven4, 99999999] }, "rut"), 409);
+      if (vOtro) {
+        // Una venta de otro vehículo (p.ej. la oficina la cambió mientras la
+        // tablet tenía la pestaña abierta) rechaza todo.
+        await expectErr(R.salidaDirecta(EMP, { vehiculo_id: v1, venta_ids: [ven4, ven6] }, "rut"), 409, /otro vehículo|no está disponible/);
+      }
+      await expectErr(R.salidaDirecta(2, { vehiculo_id: v1, venta_ids: [ven4] }, "rut"), 400, /distribuidora/);
+      assert.strictEqual(await cuentaRepartos(), antes, "quedó un reparto creado por un intento fallido");
+      const e = await q("SELECT reparto_id, estado FROM venta_envio WHERE venta_id=?", [ven4]);
+      assert.deepStrictEqual([e[0].reparto_id, e[0].estado], [null, "PENDIENTE"]);
+    });
+    await t("salida directa: crea el reparto ya EN_RUTA con las cajas congeladas", async () => {
+      const id = await R.salidaDirecta(
+        EMP,
+        { vehiculo_id: v1, chofer_id: chofer, venta_ids: [ven4, ven5, ven4] },
+        "rut"
+      );
+      assert(id > 0);
+      const g = await R.getById(EMP, id);
+      assert.strictEqual(g.estado, "EN_RUTA");
+      assert.strictEqual(g.vehiculo_id, v1);
+      assert.strictEqual(g.chofer_id, chofer);
+      assert.strictEqual(g.creado_por, "rut");
+      assert.strictEqual(g.salida_por, "rut");
+      assert(g.salida_en);
+      assert.deepStrictEqual(g.ventas.map((v) => v.venta_id).sort(), [ven4, ven5].sort());
+      assert.deepStrictEqual(g.cajas.map((c) => [c.tipo_caja, c.cajas_salida]), [["710_ROJO", 3], ["COCA", 2]]);
+      const env = await q("SELECT estado, TRIM(chofer_id) AS chofer FROM venta_envio WHERE reparto_id=? ORDER BY venta_id", [id]);
+      assert(env.every((x) => x.estado === "EN_RUTA" && x.chofer === chofer), JSON.stringify(env));
+      // Ya no figuran como disponibles y no se pueden volver a despachar.
+      const d = await R.ventasDisponibles(EMP, {});
+      assert(!d.some((x) => x.venta_id === ven4 || x.venta_id === ven5));
+      await expectErr(R.salidaDirecta(EMP, { vehiculo_id: v1, venta_ids: [ven4] }, "rut"), 409);
+    });
+
     console.log("Ventas de un reparto que ya salió");
     await t("borrar venta de reparto en ruta bloqueado", async () => {
       const res = fakeRes();
@@ -528,13 +575,15 @@ const db = require("../config/db");
           assert.strictEqual((await pasaPermiso(m, p, { id: "nada", isAdmin: "S" })).pasa, true, p);
         }
       });
-      await t("ruteador: lee y confirma, no arma", async () => {
+      await t("ruteador: lee, ve las ventas por vehículo, despacha y confirma; no arma en oficina", async () => {
         const u = user("ruteador");
         assert.strictEqual((await pasaPermiso("get", "/", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("get", "/:id", u)).pasa, true);
+        assert.strictEqual((await pasaPermiso("get", "/ventas-disponibles", u)).pasa, true);
+        assert.strictEqual((await pasaPermiso("post", "/salida-directa", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/:id/salida", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/:id/recepcion", u)).pasa, true);
-        for (const [m, p] of [["post", "/"], ["put", "/:id"], ["post", "/:id/anular"], ["post", "/:id/ventas"], ["delete", "/:id/ventas/:ventaId"], ["get", "/ventas-disponibles"]]) {
+        for (const [m, p] of [["post", "/"], ["put", "/:id"], ["post", "/:id/anular"], ["post", "/:id/ventas"], ["delete", "/:id/ventas/:ventaId"]]) {
           const r = await pasaPermiso(m, p, u);
           assert.strictEqual(r.pasa, false, `${m} ${p}`);
           assert.strictEqual(r.status, 403, `${m} ${p}`);
@@ -547,10 +596,13 @@ const db = require("../config/db");
         }
         assert.strictEqual((await pasaPermiso("post", "/:id/salida", u)).status, 403);
         assert.strictEqual((await pasaPermiso("post", "/:id/recepcion", u)).status, 403);
+        assert.strictEqual((await pasaPermiso("post", "/salida-directa", u)).status, 403);
       });
       await t("solo lectura y sin permisos", async () => {
         assert.strictEqual((await pasaPermiso("get", "/", user("consulta"))).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/", user("consulta"))).status, 403);
+        assert.strictEqual((await pasaPermiso("post", "/salida-directa", user("consulta"))).status, 403);
+        assert.strictEqual((await pasaPermiso("get", "/ventas-disponibles", user("nada"))).status, 403);
         assert.strictEqual((await pasaPermiso("get", "/", user("nada"))).status, 403);
         assert.strictEqual((await pasaPermiso("get", "/", undefined)).status, 401);
       });

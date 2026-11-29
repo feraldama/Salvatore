@@ -99,6 +99,17 @@ exports.confirmarSalida = async (req, res) => {
   }
 };
 
+// Tablet: crea el reparto con las ventas marcadas de un vehículo y sale.
+exports.salidaDirecta = async (req, res) => {
+  try {
+    const id = await Reparto.salidaDirecta(req.empresaId, req.body || {}, usuarioDe(req));
+    console.log(`reparto #${id}: salida directa confirmada por ${usuarioDe(req) ?? "?"}`);
+    res.status(201).json({ id, message: "Salida confirmada" });
+  } catch (err) {
+    fail(res, err, "salidaDirecta");
+  }
+};
+
 exports.confirmarRecepcion = async (req, res) => {
   try {
     const result = await Reparto.confirmarRecepcion(

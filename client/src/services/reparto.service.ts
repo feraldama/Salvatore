@@ -180,6 +180,20 @@ export const quitarVenta = async (id: number, ventaId: number) => {
   }
 };
 
+// Tablet: crea el reparto con las ventas marcadas de un vehículo y sale.
+export const salidaDirecta = async (data: {
+  vehiculo_id: number;
+  chofer_id?: string | null;
+  venta_ids: number[];
+}): Promise<number> => {
+  try {
+    const res = await api.post("/repartos/salida-directa", data);
+    return res.data.id;
+  } catch (error) {
+    throw fail(error, "Error al confirmar la salida");
+  }
+};
+
 export const confirmarSalida = async (id: number) => {
   try {
     await api.post(`/repartos/${id}/salida`);
