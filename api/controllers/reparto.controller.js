@@ -40,6 +40,17 @@ exports.ventasDisponibles = async (req, res) => {
   }
 };
 
+// ?ventas=1,2,3 -> productos y cajas por tipo a cargar.
+exports.resumenCarga = async (req, res) => {
+  try {
+    const ids = String(req.query.ventas || "").split(",").filter(Boolean);
+    const data = await Reparto.resumenCarga(req.empresaId, ids);
+    res.json({ data });
+  } catch (err) {
+    fail(res, err, "resumenCarga");
+  }
+};
+
 exports.create = async (req, res) => {
   try {
     const id = await Reparto.create(req.empresaId, req.body || {}, usuarioDe(req));
@@ -96,6 +107,27 @@ exports.confirmarSalida = async (req, res) => {
     res.json({ message: "Salida confirmada" });
   } catch (err) {
     fail(res, err, "confirmarSalida");
+  }
+};
+
+// Tablet: crea el reparto con las ventas marcadas de un vehículo y sale.
+exports.salidaDirecta = async (req, res) => {
+  try {
+    const id = await Reparto.salidaDirecta(req.empresaId, req.body || {}, usuarioDe(req));
+    console.log(`reparto #${id}: salida directa confirmada por ${usuarioDe(req) ?? "?"}`);
+    res.status(201).json({ id, message: "Salida confirmada" });
+  } catch (err) {
+    fail(res, err, "salidaDirecta");
+  }
+};
+
+exports.deshacerSalida = async (req, res) => {
+  try {
+    const n = await Reparto.deshacerSalida(req.empresaId, req.params.id);
+    console.log(`reparto #${req.params.id}: salida deshecha por ${usuarioDe(req) ?? "?"} (${n} ventas vuelven a pendientes)`);
+    res.json({ message: "Salida deshecha", ventas: n });
+  } catch (err) {
+    fail(res, err, "deshacerSalida");
   }
 };
 

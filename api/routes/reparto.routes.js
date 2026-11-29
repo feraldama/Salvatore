@@ -21,7 +21,9 @@ const cobro = (accion) => verificarPermiso("CORREGIRCOBROENVIO", accion);
 
 // Consulta (oficina y ruteador)
 router.get("/", leer, reparto.list);
-router.get("/ventas-disponibles", oficina("leer"), reparto.ventasDisponibles);
+// El ruteador también las lee: arma sus pestañas por vehículo con ellas.
+router.get("/ventas-disponibles", leer, reparto.ventasDisponibles);
+router.get("/carga", leer, reparto.resumenCarga);
 router.get("/:id", leer, reparto.getById);
 
 // Oficina: armado
@@ -31,8 +33,11 @@ router.post("/:id/anular", oficina("editar"), reparto.anular);
 router.post("/:id/ventas", oficina("editar"), reparto.asignarVentas);
 router.delete("/:id/ventas/:ventaId", oficina("editar"), reparto.quitarVenta);
 
-// Ruteador (tablet): control de salida y recepción
+// Ruteador (tablet): salida (directa por vehículo o de un reparto armado en
+// oficina) y recepción
+router.post("/salida-directa", ruteador, reparto.salidaDirecta);
 router.post("/:id/salida", ruteador, reparto.confirmarSalida);
+router.post("/:id/deshacer-salida", ruteador, reparto.deshacerSalida);
 router.post("/:id/recepcion", ruteador, reparto.confirmarRecepcion);
 
 // Cajero: forma de pago de una venta de envío del reparto

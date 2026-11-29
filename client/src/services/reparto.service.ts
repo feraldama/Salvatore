@@ -63,6 +63,8 @@ export interface RepartoVenta {
   envio_estado: string | null;
   /** Volvió sin entregar en la recepción (quedó libre para otro reparto). */
   no_entregada: boolean;
+  /** Lo cobrado por forma de pago (movimientos de caja de la venta). */
+  cobro?: MontosPagoEnvio;
 }
 
 export interface RepartoProducto {
@@ -90,6 +92,7 @@ export interface VentaDisponible {
   venta_id: number;
   venta_fecha: string;
   venta_total: number;
+  cliente_id: number | null;
   cliente: string | null;
   vehiculo_id: number;
   vehiculo_chapa: string;
@@ -180,11 +183,47 @@ export const quitarVenta = async (id: number, ventaId: number) => {
   }
 };
 
+// Tablet: productos y cajas por tipo de las ventas marcadas (antes de salir).
+export const getResumenCarga = async (
+  ventaIds: number[],
+): Promise<{ productos: RepartoProducto[]; cajas: { tipo_caja: string; cajas: number }[] }> => {
+  try {
+    const res = await api.get("/repartos/carga", { params: { ventas: ventaIds.join(",") } });
+    return res.data.data;
+  } catch (error) {
+    throw fail(error, "Error al calcular la carga");
+  }
+};
+
+// Tablet: crea el reparto con las ventas marcadas de un vehículo y sale.
+export const salidaDirecta = async (data: {
+  vehiculo_id: number;
+  chofer_id?: string | null;
+  venta_ids: number[];
+}): Promise<number> => {
+  try {
+    const res = await api.post("/repartos/salida-directa", data);
+    return res.data.id;
+  } catch (error) {
+    throw fail(error, "Error al confirmar la salida");
+  }
+};
+
 export const confirmarSalida = async (id: number) => {
   try {
     await api.post(`/repartos/${id}/salida`);
   } catch (error) {
     throw fail(error, "Error al confirmar la salida");
+  }
+};
+
+// Ruteador: deshace una salida equivocada (primeros minutos, antes de recibir).
+// El reparto se anula y sus ventas vuelven a pendientes.
+export const deshacerSalida = async (id: number) => {
+  try {
+    await api.post(`/repartos/${id}/deshacer-salida`);
+  } catch (error) {
+    throw fail(error, "Error al deshacer la salida");
   }
 };
 

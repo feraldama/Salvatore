@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Swal from "sweetalert2";
 import {
   ArrowLeftIcon,
   ArrowPathIcon,
+  ArrowsRightLeftIcon,
+  BanknotesIcon,
+  MagnifyingGlassIcon,
   MinusIcon,
   PlusIcon,
   TruckIcon,
@@ -20,20 +23,46 @@ import {
   getReparto,
   confirmarSalida,
   confirmarRecepcion,
+  deshacerSalida,
+  getVentasDisponibles,
+  getResumenCarga,
+  salidaDirecta,
+  METODOS_PAGO_ENVIO,
+  type MetodoPagoEnvio,
+  type MontosPagoEnvio,
   type Reparto,
   type RepartoDetalle,
+  type VentaDisponible,
 } from "../../services/reparto.service";
+import {
+  getChoferes,
+  getChoferesDeVehiculo,
+  getVehiculosActivos,
+  type Chofer,
+  type VehiculoFlota,
+} from "../../services/flota.service";
+import { updateEnvioVehiculo } from "../../services/venta.service";
 import { formatFecha, formatFechaHora, formatMiles } from "../../utils/utils";
 import { labelTipoCaja } from "../../utils/tiposCaja";
+import { hoyISO, sumarDias } from "./fechas";
+import { imprimirHojaDeCarga } from "./hojaDeCarga";
+import { CorregirCobroModal } from "./RepartosPage";
 
-// Pantalla del RUTEADOR (pensada para tablet): controla la SALIDA de los
-// repartos armados y la RECEPCIÓN de los que vuelven, contando las cajas
-// retornables por tipo. Botones y números grandes para uso táctil.
+// Pantalla del RUTEADOR (pensada para tablet): controla la SALIDA y la
+// RECEPCIÓN de los vehículos, contando las cajas retornables por tipo. La
+// salida se arma acá mismo: una pestaña por vehículo con las ventas de envío
+// que ya traen ese vehículo desde la venta; el ruteador marca las que salen y
+// confirma. Botones y números grandes para uso táctil.
 
 type Modo = "salida" | "recepcion";
 const msg = (e: unknown, fallback: string) =>
   (e as { message?: string })?.message || fallback;
 const REFRESCO_MS = 30000;
+// Minutos en que una salida se puede deshacer (api: VENTANA_DESHACER_MIN en
+// reparto.model; el servidor es el que manda).
+const VENTANA_DESHACER_MIN = 15;
+const puedeDeshacer = (salidaEn: string | null) =>
+  Boolean(salidaEn) && Date.now() - new Date(salidaEn!).getTime() < VENTANA_DESHACER_MIN * 60_000;
 
 function TarjetaReparto({ r, onClick }: { r: Reparto; onClick: () => void }) {
   return (
@@ -55,6 +84,526 @@ function TarjetaReparto({ r, onClick }: { r: Reparto; onClick: () => void }) {
         {r.salida_en && <span>Salió {formatFechaHora(r.salida_en)}</span>}
       </div>
     </button>
+  );
+}
+
+// ── Salida por vehículo (pestañas) ─────────────────────────────────────────
+const nombreChofer = (c: Chofer) => `${c.nombre} ${c.apellido ?? ""}`.trim();
+
+// Una venta pendiente vendida hace más de DIAS_ATRASO días se resalta.
+const DIAS_ATRASO = 2;
+
+type ResumenCarga = Awaited<ReturnType<typeof getResumenCarga>>;
+type Grupo = { clave: string; cliente: string; ventas: VentaDisponible[] };
+
+const casillaCls = (estado: "si" | "no" | "algunas") =>
+  `h-8 w-8 shrink-0 rounded-lg border-2 flex items-center justify-center text-xl font-bold ${
+    estado === "no" ? "border-border" : "border-brand-600 bg-brand-600 text-white"
+  }`;
+
+function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
+  const limiteAtraso = sumarDias(hoyISO(), -DIAS_ATRASO);
+  const [ventas, setVentas] = useState<VentaDisponible[]>([]);
+  // Repartos en ruta (sin recibir), para avisar antes de otra salida del mismo vehículo.
+  const [enRuta, setEnRuta] = useState<Reparto[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [tab, setTab] = useState<number | null>(null);
+  const [sel, setSel] = useState<Set<number>>(() => new Set());
+  const [busqueda, setBusqueda] = useState("");
+  const [choferes, setChoferes] = useState<Chofer[]>([]);
+  const [vehiculosFlota, setVehiculosFlota] = useState<VehiculoFlota[]>([]);
+  // Choferes asignados a cada vehículo en Flota (se propone el primero activo)
+  // y el que eligió el ruteador, por vehículo.
+  const [asignadosDe, setAsignadosDe] = useState<Record<number, string[]>>({});
+  const [choferDe, setChoferDe] = useState<Record<number, string>>({});
+  const [resumen, setResumen] = useState<ResumenCarga | null>(null);
+  const [verProductos, setVerProductos] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const cargar = useCallback(async (silencioso = false) => {
+    if (!silencioso) setLoading(true);
+    setError(null);
+    try {
+      // Todas las pendientes: las viejas de antes de los repartos se
+      // cerraron con scripts/cerrar_envios_pendientes.js.
+      const [data, rutas] = await Promise.all([
+        getVentasDisponibles({}),
+        getRepartos({ estado: "EN_RUTA" }).catch(() => [] as Reparto[]),
+      ]);
+      setVentas(data);
+      setEnRuta(rutas);
+      // Lo marcado que ya salió (otra tablet) o cambió de vehículo se desmarca.
+      const ids = new Set(data.map((v) => v.venta_id));
+      setSel((prev) => new Set([...prev].filter((id) => ids.has(id))));
+    } catch (e) {
+      setError(msg(e, "Error al obtener las ventas de envío"));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (saving) return;
+    cargar();
+    const t = window.setInterval(() => cargar(true), REFRESCO_MS);
+    return () => window.clearInterval(t);
+  }, [cargar, saving]);
+
+  useEffect(() => {
+    getChoferes()
+      .then((cs) => setChoferes(cs.filter((c) => c.estado !== "I")))
+      .catch(() => setChoferes([]));
+    getVehiculosActivos()
+      .then(setVehiculosFlota)
+      .catch(() => setVehiculosFlota([]));
+  }, []);
+
+  const vehiculos = useMemo(() => {
+    const m = new Map<number, { id: number; chapa: string; n: number; atrasadas: number }>();
+    for (const v of ventas) {
+      const x = m.get(v.vehiculo_id) ?? { id: v.vehiculo_id, chapa: v.vehiculo_chapa, n: 0, atrasadas: 0 };
+      x.n++;
+      if (String(v.venta_fecha).slice(0, 10) < limiteAtraso) x.atrasadas++;
+      m.set(v.vehiculo_id, x);
+    }
+    return [...m.values()].sort((a, b) => a.chapa.localeCompare(b.chapa));
+  }, [ventas, limiteAtraso]);
+
+  const actual = vehiculos.find((v) => v.id === tab) ?? vehiculos[0] ?? null;
+  const ventasTab = useMemo(
+    () => (actual ? ventas.filter((v) => v.vehiculo_id === actual.id) : []),
+    [ventas, actual],
+  );
+  const marcadas = ventasTab.filter((v) => sel.has(v.venta_id));
+  const cajasMarcadas = marcadas.reduce((a, v) => a + v.cajas, 0);
+
+  // Búsqueda por cliente o N° de venta; "Marcar todas" actúa sobre lo visible.
+  const visibles = useMemo(() => {
+    const q = busqueda.trim().toLowerCase();
+    if (!q) return ventasTab;
+    return ventasTab.filter(
+      (v) => String(v.venta_id).includes(q) || (v.cliente ?? "").toLowerCase().includes(q),
+    );
+  }, [ventasTab, busqueda]);
+  const todas = visibles.length > 0 && visibles.every((v) => sel.has(v.venta_id));
+
+  // Agrupadas por cliente (alfabético): se cargan juntas.
+  const grupos = useMemo(() => {
+    const m = new Map<string, Grupo>();
+    for (const v of visibles) {
+      const clave = v.cliente_id != null ? `c${v.cliente_id}` : `v${v.venta_id}`;
+      const g = m.get(clave) ?? { clave, cliente: v.cliente ?? "Sin cliente", ventas: [] };
+      g.ventas.push(v);
+      m.set(clave, g);
+    }
+    return [...m.values()].sort((a, b) => a.cliente.localeCompare(b.cliente));
+  }, [visibles]);
+
+  // Resumen de carga de lo marcado (productos y cajas por tipo), en vivo.
+  const claveMarcadas = marcadas
+    .map((v) => v.venta_id)
+    .sort((a, b) => a - b)
+    .join(",");
+  useEffect(() => {
+    if (!claveMarcadas) {
+      setResumen(null);
+      return;
+    }
+    let vigente = true;
+    const t = window.setTimeout(() => {
+      getResumenCarga(claveMarcadas.split(",").map(Number))
+        .then((r) => vigente && setResumen(r))
+        .catch(() => vigente && setResumen(null));
+    }, 300);
+    return () => {
+      vigente = false;
+      window.clearTimeout(t);
+    };
+  }, [claveMarcadas]);
+
+  // Trae los choferes asignados al vehículo la primera vez que se abre la pestaña.
+  useEffect(() => {
+    if (!actual || asignadosDe[actual.id] !== undefined) return;
+    const id = actual.id;
+    getChoferesDeVehiculo(id)
+      .catch(() => [] as string[])
+      .then((ids) => setAsignadosDe((p) => ({ ...p, [id]: ids })));
+  }, [actual, asignadosDe]);
+
+  // Solo vale un chofer activo (los inactivos no están en la lista).
+  const activo = (id: string) => choferes.find((c) => c.usuario_id.trim() === id.trim());
+  const asignados = actual ? asignadosDe[actual.id] : undefined;
+  const elegido = actual ? choferDe[actual.id] : undefined;
+  const propuesto = (asignados ?? []).find((id) => activo(id));
+  const chofer = activo(elegido ?? propuesto ?? "");
+  const choferId = chofer?.usuario_id ?? "";
+  const sinChoferEnFlota = asignados !== undefined && choferes.length > 0 && !propuesto;
+  const enRutaDelVehiculo = actual ? enRuta.filter((r) => r.vehiculo_id === actual.id) : [];
+  const textoEnRuta = enRutaDelVehiculo
+    .map((r) => `#${r.id}${r.salida_en ? ` (salió ${formatFechaHora(r.salida_en)})` : ""}`)
+    .join(", ");
+
+  const marcar = (ids: number[], valor: boolean) =>
+    setSel((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (valor) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  const toggle = (id: number) => marcar([id], !sel.has(id));
+
+  const mover = async (v: VentaDisponible) => {
+    const otros = vehiculosFlota.filter((x) => x.id !== v.vehiculo_id);
+    if (!otros.length) {
+      Swal.fire("Sin otros vehículos", "No hay otro vehículo activo en Flota.", "info");
+      return;
+    }
+    const r = await Swal.fire({
+      title: `Pasar la venta #${v.venta_id} a otro vehículo`,
+      text: v.cliente ?? undefined,
+      input: "select",
+      inputOptions: Object.fromEntries(otros.map((x) => [String(x.id), x.chapa])),
+      inputPlaceholder: "Elija el vehículo",
+      showCancelButton: true,
+      confirmButtonText: "Pasar",
+      cancelButtonText: "Cancelar",
+      inputValidator: (val) => (val ? undefined : "Elija el vehículo"),
+    });
+    if (!r.isConfirmed) return;
+    try {
+      const res = await updateEnvioVehiculo(v.venta_id, Number(r.value));
+      marcar([v.venta_id], false);
+      Swal.fire({ icon: "success", title: `Pasada a ${res.chapa}`, timer: 1500, showConfirmButton: false });
+      cargar(true);
+    } catch (e) {
+      Swal.fire("No se pudo pasar", msg(e, "Error al cambiar el vehículo"), "error");
+      cargar(true);
+    }
+  };
+
+  const confirmar = async () => {
+    if (!actual || !marcadas.length) return;
+    const ok = await Swal.fire({
+      title: `¿Confirmar la salida de ${actual.chapa}?`,
+      html:
+        `Salen <b>${marcadas.length}</b> venta(s) y <b>${formatMiles(cajasMarcadas)}</b> caja(s) retornable(s).<br>` +
+        `Chofer: <b>${chofer ? nombreChofer(chofer) : "sin asignar"}</b>` +
+        (enRutaDelVehiculo.length
+          ? `<br><br><span style="color:#b45309">Ojo: ${actual.chapa} todavía tiene en ruta el reparto ${textoEnRuta}, sin recibir.</span>`
+          : ""),
+      icon: "question",
+      showCancelButton: true,
+      confirmButtonText: "Confirmar salida",
+      cancelButtonText: "Cancelar",
+    });
+    if (!ok.isConfirmed) return;
+    setSaving(true);
+    try {
+      const id = await salidaDirecta({
+        vehiculo_id: actual.id,
+        chofer_id: choferId || null,
+        venta_ids: marcadas.map((v) => v.venta_id),
+      });
+      setSel(new Set());
+      setBusqueda("");
+      // La hoja de carga queda lista para el chofer.
+      const det = await getReparto(id).catch(() => null);
+      const r = await Swal.fire({
+        icon: "success",
+        title: "Salida confirmada",
+        text:
+          `Reparto #${id}. Al volver, aparece en "Llegan (recepción)". ` +
+          `Si se equivocó, puede deshacerla desde ahí en los próximos ${VENTANA_DESHACER_MIN} minutos.`,
+        showConfirmButton: Boolean(det),
+        confirmButtonText: "Imprimir hoja de carga",
+        showCancelButton: true,
+        cancelButtonText: "Listo",
+      });
+      if (r.isConfirmed && det) imprimirHojaDeCarga(det);
+    } catch (e) {
+      // Recarga ya (sin esperar el refresco): lo que salió en otra tablet o
+      // cambió de vehículo se desmarca solo.
+      await cargar(true);
+      Swal.fire(
+        "No se pudo confirmar",
+        `${msg(e, "Error al confirmar la salida").replace(/\s*Actualice la lista\.?\s*$/, "")} ` +
+          "La lista ya se actualizó: revise lo marcado.",
+        "error",
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const filtroCls =
+    "h-12 w-full text-base bg-surface border border-border rounded-xl px-3 text-text focus:outline-none focus:ring-2 focus:ring-brand-600/30";
+
+  const filaVenta = (v: VentaDisponible, conCliente: boolean) => {
+    const marcada = sel.has(v.venta_id);
+    const atrasada = String(v.venta_fecha).slice(0, 10) < limiteAtraso;
+    return (
+      <div key={v.venta_id} className="flex items-stretch gap-2">
+        <button
+          type="button"
+          onClick={() => toggle(v.venta_id)}
+          aria-pressed={marcada}
+          className={`flex-1 min-w-0 text-left rounded-xl border-2 bg-surface p-3 flex items-center gap-4 cursor-pointer ${
+            marcada ? "border-brand-600 bg-brand-50" : atrasada ? "border-warning-500" : "border-border"
+          }`}
+        >
+          <span className={casillaCls(marcada ? "si" : "no")} aria-hidden>
+            {marcada ? "✓" : ""}
+          </span>
+          <span className="flex-1 min-w-0">
+            {conCliente && (
+              <span className="block text-lg font-semibold text-text truncate">{v.cliente ?? "Sin cliente"}</span>
+            )}
+            <span className={`block text-base ${conCliente ? "text-text-muted" : "text-text"}`}>
+              Venta #{v.venta_id} · {formatFecha(v.venta_fecha)} · Gs. {formatMiles(v.venta_total)}
+              {atrasada && (
+                <span className="ml-2 rounded-md bg-warning-50 px-2 py-0.5 text-sm font-semibold text-warning-700">
+                  Atrasada
+                </span>
+              )}
+            </span>
+          </span>
+          <span className="text-right shrink-0">
+            <span className="block text-2xl font-bold text-text">{formatMiles(v.cajas)}</span>
+            <span className="block text-sm text-text-muted">caja(s)</span>
+          </span>
+        </button>
+        {puedeEditar && (
+          <button
+            type="button"
+            onClick={() => mover(v)}
+            aria-label={`Pasar la venta ${v.venta_id} a otro vehículo`}
+            title="Pasar a otro vehículo"
+            className="w-14 shrink-0 rounded-xl border border-border bg-surface flex flex-col items-center justify-center text-text-muted active:bg-surface-sunken cursor-pointer"
+          >
+            <ArrowsRightLeftIcon className="h-6 w-6" />
+            <span className="text-xs">Mover</span>
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-4 pb-28">
+      {loading ? (
+        <LoadingState fullPage={false} />
+      ) : error ? (
+        <ErrorState message={error} onRetry={() => cargar()} />
+      ) : !actual ? (
+        <EmptyState
+          title="No hay ventas de envío pendientes"
+          description="La lista se actualiza sola cada 30 segundos."
+        />
+      ) : (
+        <>
+          <div role="tablist" className="flex gap-2 overflow-x-auto pb-1">
+            {vehiculos.map((v) => {
+              const esActual = v.id === actual.id;
+              return (
+                <button
+                  key={v.id}
+                  role="tab"
+                  aria-selected={esActual}
+                  onClick={() => {
+                    setTab(v.id);
+                    setBusqueda("");
+                  }}
+                  className={`shrink-0 flex items-center gap-2 rounded-xl border-2 px-4 py-3 text-lg font-bold cursor-pointer ${
+                    esActual
+                      ? "border-brand-600 bg-brand-50 text-brand-700"
+                      : "border-border bg-surface text-text-muted"
+                  }`}
+                >
+                  <TruckIcon className="h-6 w-6" />
+                  {v.chapa}
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-sm ${
+                      esActual ? "bg-brand-600 text-white" : "bg-surface-sunken text-text-muted"
+                    }`}
+                  >
+                    {v.n}
+                  </span>
+                  {v.atrasadas > 0 && (
+                    <span
+                      className="rounded-full bg-warning-50 px-2 py-0.5 text-sm text-warning-700"
+                      title="Ventas atrasadas"
+                    >
+                      {v.atrasadas} atras.
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div>
+            <label className="block">
+              <span className="block text-sm text-text-muted mb-1">Chofer</span>
+              <select
+                value={choferId}
+                onChange={(e) => setChoferDe((p) => ({ ...p, [actual.id]: e.target.value }))}
+                className={filtroCls}
+              >
+                <option value="">Sin asignar</option>
+                {choferes.map((c) => (
+                  <option key={c.usuario_id} value={c.usuario_id}>
+                    {nombreChofer(c)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {sinChoferEnFlota && (
+              <p className="mt-1 text-sm text-warning-700">
+                Este vehículo no tiene un chofer activo asignado en Flota: elíjalo de la lista.
+              </p>
+            )}
+          </div>
+
+          {enRutaDelVehiculo.length > 0 && (
+            <div role="alert" className="rounded-xl border border-warning-600 bg-warning-50 p-3 text-base text-warning-700">
+              {actual!.chapa} todavía tiene en ruta el reparto {textoEnRuta}, sin recibir. Si es un segundo viaje,
+              reciba el primero cuando vuelva; si fue una salida equivocada, deshágala desde «Llegan (recepción)».
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 min-w-56">
+              <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-text-muted" />
+              <input
+                value={busqueda}
+                onChange={(e) => setBusqueda(e.target.value)}
+                placeholder="Buscar cliente o N° de venta"
+                aria-label="Buscar cliente o número de venta"
+                className={`${filtroCls} pl-10`}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => marcar(visibles.map((v) => v.venta_id), !todas)}
+              disabled={!visibles.length}
+              className="h-12 px-4 rounded-xl border border-border bg-surface text-base font-semibold text-text cursor-pointer disabled:opacity-50"
+            >
+              {todas ? "Desmarcar todas" : busqueda.trim() ? "Marcar las encontradas" : "Marcar todas"}
+            </button>
+          </div>
+
+          {marcadas.length > 0 && (
+            <section className="rounded-xl border border-border bg-surface p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-lg font-semibold text-text">Para cargar</h2>
+                {resumen && resumen.productos.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setVerProductos((x) => !x)}
+                    className="text-base font-semibold text-brand-700 cursor-pointer"
+                  >
+                    {verProductos ? "Ocultar productos" : `Ver productos (${resumen.productos.length})`}
+                  </button>
+                )}
+              </div>
+              {!resumen ? (
+                <p className="mt-2 text-text-muted">Calculando…</p>
+              ) : (
+                <>
+                  {resumen.cajas.length ? (
+                    <div className="mt-3 grid grid-cols-2 md:grid-cols-4 gap-2">
+                      {resumen.cajas.map((c) => (
+                        <div key={c.tipo_caja} className="rounded-lg bg-surface-sunken p-2">
+                          <div className="text-sm text-text-muted">{labelTipoCaja(c.tipo_caja)}</div>
+                          <div className="text-2xl font-bold text-text">{formatMiles(c.cajas)}</div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="mt-2 text-text-muted">Sin cajas retornables.</p>
+                  )}
+                  {verProductos && (
+                    <div className="mt-3 divide-y divide-border border-t border-border">
+                      {resumen.productos.map((p) => (
+                        <div key={p.producto_id} className="flex items-center justify-between gap-3 py-2 text-base">
+                          <span className="text-text">{p.producto_nombre}</span>
+                          <span className="font-semibold text-text whitespace-nowrap">
+                            {p.cajas ? `${formatMiles(p.cajas)} caja(s)` : ""}
+                            {p.cajas && p.unidades ? " + " : ""}
+                            {p.unidades ? `${formatMiles(p.unidades)} unid.` : ""}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </section>
+          )}
+
+          <p className="text-base text-text-muted">
+            Marque las ventas que salen en este viaje. Las que no marque quedan pendientes para el próximo.
+          </p>
+          {!grupos.length ? (
+            <p className="text-text-muted">Sin resultados.</p>
+          ) : (
+            <div className="space-y-3">
+              {grupos.map((g) => {
+                if (g.ventas.length === 1) return filaVenta(g.ventas[0], true);
+                const n = g.ventas.filter((v) => sel.has(v.venta_id)).length;
+                const estado = n === 0 ? "no" : n === g.ventas.length ? "si" : "algunas";
+                const ids = g.ventas.map((v) => v.venta_id);
+                return (
+                  <div key={g.clave} className="rounded-xl border border-border bg-surface-sunken p-2 space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => marcar(ids, estado !== "si")}
+                      aria-pressed={estado === "si"}
+                      className="w-full text-left flex items-center gap-4 px-1 py-1 cursor-pointer"
+                    >
+                      <span className={casillaCls(estado)} aria-hidden>
+                        {estado === "si" ? "✓" : estado === "algunas" ? "–" : ""}
+                      </span>
+                      <span className="flex-1 min-w-0">
+                        <span className="block text-lg font-semibold text-text truncate">{g.cliente}</span>
+                        <span className="block text-sm text-text-muted">
+                          {g.ventas.length} ventas · {formatMiles(g.ventas.reduce((a, v) => a + v.cajas, 0))} caja(s)
+                          · toque para marcarlas todas
+                        </span>
+                      </span>
+                    </button>
+                    {g.ventas.map((v) => filaVenta(v, false))}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="fixed inset-x-0 bottom-0 z-10 border-t border-border bg-surface/95 p-3 backdrop-blur">
+            <div className="max-w-5xl mx-auto">
+              <Button
+                size="lg"
+                variant="success"
+                fullWidth
+                loading={saving}
+                disabled={!puedeEditar || !marcadas.length}
+                onClick={confirmar}
+                className="py-4! text-lg!"
+              >
+                {!puedeEditar
+                  ? "No tiene permiso para confirmar"
+                  : !marcadas.length
+                    ? "Marque las ventas que salen"
+                    : `Confirmar salida de ${actual.chapa}: ${marcadas.length} venta(s), ${formatMiles(cajasMarcadas)} caja(s)`}
+              </Button>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -126,7 +675,29 @@ function DetalleSalida({ det, onHecho }: { det: RepartoDetalle; onHecho: () => v
 }
 
 // ── Detalle: recepción ─────────────────────────────────────────────────────
-function DetalleRecepcion({ det, onHecho }: { det: RepartoDetalle; onHecho: () => void }) {
+const LABEL_METODO: Record<MetodoPagoEnvio, string> = Object.fromEntries(
+  METODOS_PAGO_ENVIO.map((m) => [m.key, m.label]),
+) as Record<MetodoPagoEnvio, string>;
+
+// "Efectivo 100.000 · Transferencia 150.000" (solo las formas con monto).
+const textoCobro = (c?: MontosPagoEnvio) => {
+  const partes = METODOS_PAGO_ENVIO.filter((m) => (c?.[m.key] ?? 0) > 0).map(
+    (m) => `${m.label} ${formatMiles(c![m.key])}`,
+  );
+  return partes.length ? partes.join(" · ") : "Sin cobro registrado";
+};
+
+function DetalleRecepcion({
+  det,
+  onHecho,
+  onRecargar,
+}: {
+  det: RepartoDetalle;
+  onHecho: () => void;
+  onRecargar: () => void;
+}) {
+  const puedeCorregirCobro = usePermiso("CORREGIRCOBROENVIO", "editar");
+  const [cobroVentaId, setCobroVentaId] = useState<number | null>(null);
   // Arranca vacío: el ruteador tiene que contar, no aceptar lo esperado.
   const [recibidas, setRecibidas] = useState<Record<string, number | "">>(() =>
     Object.fromEntries(det.cajas.map((c) => [c.tipo_caja, ""])),
@@ -153,6 +724,17 @@ function DetalleRecepcion({ det, onHecho }: { det: RepartoDetalle; onHecho: () =
   );
   const obsObligatoria = hayDiferencia || noEntregadas.size > 0;
   const obsFaltante = obsObligatoria && !observacion.trim();
+  // Lo cobrado de las ventas entregadas: el efectivo lo trae el chofer.
+  const rendicion = det.ventas
+    .filter((v) => !v.no_entregada && !noEntregadas.has(v.venta_id))
+    .reduce<MontosPagoEnvio>(
+      (a, v) => {
+        for (const m of METODOS_PAGO_ENVIO) a[m.key] += v.cobro?.[m.key] ?? 0;
+        return a;
+      },
+      { efectivo: 0, pos: 0, voucher: 0, transferencia: 0 },
+    );
+
   const motivoObs = [
     hayDiferencia && "hay diferencias",
     noEntregadas.size > 0 && "hay ventas no entregadas",
@@ -283,7 +865,19 @@ function DetalleRecepcion({ det, onHecho }: { det: RepartoDetalle; onHecho: () =
                   <div className="text-base text-text-muted">
                     Venta #{v.venta_id} · Gs. {formatMiles(v.venta_total)}
                   </div>
+                  <div className={`text-base ${noEntregada ? "text-text-muted line-through" : "text-text"}`}>
+                    {textoCobro(v.cobro)}
+                  </div>
                 </div>
+                {puedeCorregirCobro && !noEntregada && (
+                  <button
+                    type="button"
+                    onClick={() => setCobroVentaId(v.venta_id)}
+                    className="h-14 px-4 rounded-xl border border-border bg-surface text-base font-semibold text-text inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <BanknotesIcon className="h-6 w-6" /> Forma de pago
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => toggleEntrega(v.venta_id)}
@@ -300,6 +894,26 @@ function DetalleRecepcion({ det, onHecho }: { det: RepartoDetalle; onHecho: () =
             );
           })}
         </div>
+      </section>
+      <section className="rounded-xl border-2 border-brand-600 bg-surface p-4">
+        <h2 className="text-lg font-semibold text-text">Rendición del chofer</h2>
+        <div className="mt-1 text-base text-text-muted">Efectivo que tiene que entregar (ventas entregadas)</div>
+        <div className="text-4xl font-bold text-text">Gs. {formatMiles(rendicion.efectivo)}</div>
+        {(["pos", "voucher", "transferencia"] as MetodoPagoEnvio[]).some((m) => rendicion[m] > 0) && (
+          <div className="mt-2 text-base text-text-muted">
+            No los trae en mano:{" "}
+            {(["pos", "voucher", "transferencia"] as MetodoPagoEnvio[])
+              .filter((m) => rendicion[m] > 0)
+              .map((m) => `${LABEL_METODO[m]} ${formatMiles(rendicion[m])}`)
+              .join(" · ")}
+          </div>
+        )}
+        <p className="mt-2 text-sm text-text-muted">
+          Si un cliente pagó distinto de lo cargado (p. ej. transfirió lo que iba a pagar en efectivo),
+          {puedeCorregirCobro
+            ? " corríjalo con «Forma de pago» en la venta."
+            : " avise a un cajero para que corrija la forma de pago."}
+        </p>
       </section>
       <section>
         <label className="block text-lg font-semibold text-text mb-2">
@@ -325,6 +939,17 @@ function DetalleRecepcion({ det, onHecho }: { det: RepartoDetalle; onHecho: () =
       >
         {faltanCargar ? "Cargue todas las cajas recibidas" : obsFaltante ? "Escriba la observación" : "Confirmar recepción"}
       </Button>
+      {cobroVentaId != null && (
+        <CorregirCobroModal
+          repartoId={det.id}
+          ventaId={cobroVentaId}
+          onClose={() => setCobroVentaId(null)}
+          onGuardado={() => {
+            setCobroVentaId(null);
+            onRecargar();
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -371,6 +996,28 @@ export default function ControlRepartosPage() {
     }
   };
 
+  // Salida equivocada: el reparto se anula y sus ventas vuelven a la pestaña del vehículo.
+  const deshacer = async (d: RepartoDetalle) => {
+    const ok = await Swal.fire({
+      title: `¿Deshacer la salida de ${d.vehiculo_chapa}?`,
+      html:
+        `El reparto #${d.id} se anula y sus <b>${d.ventas.length}</b> venta(s) vuelven a pendientes ` +
+        `en la pestaña del vehículo, para marcarlas de nuevo.`,
+      icon: "warning",
+      showCancelButton: true,
+      confirmButtonText: "Deshacer salida",
+      cancelButtonText: "Cancelar",
+    });
+    if (!ok.isConfirmed) return;
+    try {
+      await deshacerSalida(d.id);
+      setDet(null);
+      Swal.fire({ icon: "success", title: "Salida deshecha", timer: 1500, showConfirmButton: false });
+    } catch (e) {
+      Swal.fire("No se pudo deshacer", msg(e, "Error al deshacer la salida"), "error");
+    }
+  };
+
   if (!puedeLeer) return <PermissionDenied />;
 
   if (det) {
@@ -383,19 +1030,30 @@ export default function ControlRepartosPage() {
         >
           <ArrowLeftIcon className="h-6 w-6" /> Volver
         </button>
-        <div className="mb-6">
-          <h1 className="text-3xl font-bold text-text">{det.vehiculo_chapa}</h1>
-          <p className="text-lg text-text-muted">
-            {det.chofer_nombre ?? "Sin chofer asignado"} · Reparto #{det.id} · {formatFecha(det.fecha)} ·{" "}
-            {det.ventas.length} venta(s)
-          </p>
+        <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="text-3xl font-bold text-text">{det.vehiculo_chapa}</h1>
+            <p className="text-lg text-text-muted">
+              {det.chofer_nombre ?? "Sin chofer asignado"} · Reparto #{det.id} · {formatFecha(det.fecha)} ·{" "}
+              {det.ventas.length} venta(s)
+            </p>
+          </div>
+          {puedeEditar && det.estado === "EN_RUTA" && puedeDeshacer(det.salida_en) && (
+            <Button variant="danger" onClick={() => deshacer(det)}>
+              Deshacer salida
+            </Button>
+          )}
         </div>
         {!puedeEditar ? (
           <p className="text-text-muted">No tiene permiso para confirmar.</p>
         ) : esSalida ? (
           <DetalleSalida det={det} onHecho={() => setDet(null)} />
         ) : det.estado === "EN_RUTA" ? (
-          <DetalleRecepcion det={det} onHecho={() => setDet(null)} />
+          <DetalleRecepcion
+            det={det}
+            onHecho={() => setDet(null)}
+            onRecargar={() => getReparto(det.id).then(setDet).catch(() => undefined)}
+          />
         ) : (
           <p className="text-text-muted">Este reparto ya está {det.estado.toLowerCase()}.</p>
         )}
@@ -433,13 +1091,28 @@ export default function ControlRepartosPage() {
           </button>
         ))}
       </div>
-      {loading || cargandoDet ? (
+      {modo === "salida" ? (
+        <>
+          {/* Repartos que la oficina armó a mano: siguen saliendo como antes. */}
+          {!loading && !cargandoDet && !error && repartos.length > 0 && (
+            <section className="mb-6">
+              <h2 className="text-lg font-semibold text-text mb-3">Armados en oficina</h2>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {repartos.map((r) => (
+                  <TarjetaReparto key={r.id} r={r} onClick={() => abrir(r)} />
+                ))}
+              </div>
+            </section>
+          )}
+          {cargandoDet ? <LoadingState fullPage={false} /> : <SalidaPorVehiculo puedeEditar={puedeEditar} />}
+        </>
+      ) : loading || cargandoDet ? (
         <LoadingState fullPage={false} />
       ) : error ? (
         <ErrorState message={error} onRetry={() => cargar()} />
       ) : !repartos.length ? (
         <EmptyState
-          title={modo === "salida" ? "No hay repartos listos para salir" : "No hay vehículos en ruta"}
+          title="No hay vehículos en ruta"
           description="La lista se actualiza sola cada 30 segundos."
         />
       ) : (

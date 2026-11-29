@@ -47,18 +47,7 @@ import {
 import { formatFecha, formatFechaHora, formatMiles } from "../../utils/utils";
 import { labelTipoCaja } from "../../utils/tiposCaja";
 import { imprimirHojaDeCarga } from "./hojaDeCarga";
-
-const hoyISO = () => {
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-};
-const sumarDias = (iso: string, dias: number) => {
-  const [y, m, d] = iso.split("-").map(Number);
-  const f = new Date(y, m - 1, d + dias);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${f.getFullYear()}-${pad(f.getMonth() + 1)}-${pad(f.getDate())}`;
-};
+import { hoyISO, sumarDias } from "./fechas";
 const msg = (e: unknown, fallback: string) =>
   (e as { message?: string })?.message || fallback;
 
@@ -389,7 +378,7 @@ function DiferenciaCajas({ r }: { r: Reparto }) {
 // Corrección de la forma de pago de una venta de envío: el cajero redistribuye
 // lo cobrado (p. ej. el efectivo a cobrar al entregar terminó siendo
 // transferencia). El total no cambia; cada corrección queda registrada.
-function CorregirCobroModal({
+export function CorregirCobroModal({
   repartoId,
   ventaId,
   onClose,
