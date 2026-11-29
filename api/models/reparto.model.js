@@ -10,6 +10,9 @@ const db = require("../config/db");
 // que sendError los devuelva tal cual (ver utils/errors.isSafeMessage).
 
 const ESTADOS = ["ARMADO", "EN_RUTA", "RECIBIDO", "ANULADO"];
+// Minutos después de la salida en que el ruteador todavía puede deshacerla
+// (client: VENTANA_DESHACER_MIN en ControlRepartosPage).
+const VENTANA_DESHACER_MIN = 15;
 
 function negocio(status, message) {
   return { status, message };
@@ -628,6 +631,40 @@ const Reparto = {
       await asignarEn(conn, empresaId, r, ids, { soloDelVehiculo: true });
       await salidaEn(conn, r, usuarioId);
       return id;
+    }),
+
+  // Ruteador: deshace una salida equivocada (ventas de más, chofer o vehículo
+  // mal elegido) dentro de los VENTANA_DESHACER_MIN minutos y antes de la
+  // recepción. El reparto queda ANULADO y sus ventas vuelven a PENDIENTE, sin
+  // chofer (se lo puso la salida), en su vehículo, listas para otra salida.
+  deshacerSalida: async (empresaId, id) =>
+    enTransaccion(async (conn) => {
+      const r = await lockReparto(conn, empresaId, id, ["EN_RUTA"]);
+      const [vigente] = await conn.query(
+        `SELECT salida_en > now() - make_interval(mins => ?) AS ok FROM reparto WHERE id = ?`,
+        [VENTANA_DESHACER_MIN, r.id]
+      );
+      if (!vigente[0].ok) {
+        throw negocio(
+          409,
+          `La salida se puede deshacer solo en los primeros ${VENTANA_DESHACER_MIN} minutos. Márquelas como no entregadas en la recepción.`
+        );
+      }
+      const [res] = await conn.query(
+        `UPDATE venta_envio SET estado = 'PENDIENTE', reparto_id = NULL, chofer_id = NULL
+          WHERE reparto_id = ? AND estado = 'EN_RUTA'`,
+        [r.id]
+      );
+      const [quedan] = await conn.query(
+        `SELECT COUNT(*)::int AS n FROM venta_envio WHERE reparto_id = ?`,
+        [r.id]
+      );
+      if (quedan[0].n) {
+        throw negocio(409, "Alguna venta del reparto ya cambió de estado; no se puede deshacer");
+      }
+      await conn.query(`DELETE FROM reparto_caja WHERE reparto_id = ?`, [r.id]);
+      await conn.query(`UPDATE reparto SET estado = 'ANULADO' WHERE id = ?`, [r.id]);
+      return res.affectedRows;
     }),
 
   // Ruteador: registra las cajas recibidas por tipo y las ventas que volvieron

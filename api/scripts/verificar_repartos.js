@@ -264,12 +264,13 @@ const db = require("../config/db");
       const e = await q("SELECT reparto_id, estado FROM venta_envio WHERE venta_id=?", [ven4]);
       assert.deepStrictEqual([e[0].reparto_id, e[0].estado], [null, "PENDIENTE"]);
     });
+    let ridDirecta;
     await t("salida directa: crea el reparto ya EN_RUTA con las cajas congeladas", async () => {
-      const id = await R.salidaDirecta(
+      const id = (ridDirecta = await R.salidaDirecta(
         EMP,
         { vehiculo_id: v1, chofer_id: chofer, venta_ids: [ven4, ven5, ven4] },
         "rut"
-      );
+      ));
       assert(id > 0);
       const g = await R.getById(EMP, id);
       assert.strictEqual(g.estado, "EN_RUTA");
@@ -286,6 +287,33 @@ const db = require("../config/db");
       const d = await R.ventasDisponibles(EMP, {});
       assert(!d.some((x) => x.venta_id === ven4 || x.venta_id === ven5));
       await expectErr(R.salidaDirecta(EMP, { vehiculo_id: v1, venta_ids: [ven4] }, "rut"), 409);
+    });
+
+    await t("deshacer salida: solo EN_RUTA y dentro de la ventana", async () => {
+      const armado = await R.create(EMP, { vehiculo_id: v1 }, "ofi");
+      await expectErr(R.deshacerSalida(EMP, armado), 409, /ARMADO/);
+      await expectErr(R.deshacerSalida(2, ridDirecta), 404);
+      await q("UPDATE reparto SET salida_en = now() - interval '16 minutes' WHERE id=?", [ridDirecta]);
+      await expectErr(R.deshacerSalida(EMP, ridDirecta), 409, /15 minutos/);
+      const g = await R.getById(EMP, ridDirecta);
+      assert.strictEqual(g.estado, "EN_RUTA", "un intento rechazado no cambia nada");
+      assert.strictEqual(g.ventas.length, 2);
+    });
+    await t("deshacer salida: anula el reparto y las ventas vuelven a pendientes en su vehículo", async () => {
+      await q("UPDATE reparto SET salida_en = now() - interval '5 minutes' WHERE id=?", [ridDirecta]);
+      assert.strictEqual(await R.deshacerSalida(EMP, ridDirecta), 2);
+      const g = await R.getById(EMP, ridDirecta);
+      assert.strictEqual(g.estado, "ANULADO");
+      assert.strictEqual(g.ventas.length, 0);
+      assert.strictEqual((await q("SELECT COUNT(*)::int AS n FROM reparto_caja WHERE reparto_id=?", [ridDirecta]))[0].n, 0);
+      const env = await q("SELECT estado, reparto_id, vehiculo_id, chofer_id FROM venta_envio WHERE venta_id = ANY(?::int[]) ORDER BY venta_id", [[ven4, ven5]]);
+      assert(env.every((x) => x.estado === "PENDIENTE" && x.reparto_id === null && x.vehiculo_id === v1 && x.chofer_id === null), JSON.stringify(env));
+      const d = await R.ventasDisponibles(EMP, {});
+      assert(d.some((x) => x.venta_id === ven4) && d.some((x) => x.venta_id === ven5));
+      await expectErr(R.deshacerSalida(EMP, ridDirecta), 409, /ANULADO/);
+      // Pueden volver a salir (y queda el mismo estado que antes para lo que sigue).
+      ridDirecta = await R.salidaDirecta(EMP, { vehiculo_id: v1, chofer_id: chofer, venta_ids: [ven4, ven5] }, "rut");
+      assert.strictEqual((await R.getById(EMP, ridDirecta)).estado, "EN_RUTA");
     });
 
     await t("resumen de carga de las ventas marcadas: productos y cajas por tipo", async () => {
@@ -628,6 +656,7 @@ const db = require("../config/db");
         assert.strictEqual((await pasaPermiso("post", "/salida-directa", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/:id/salida", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/:id/recepcion", u)).pasa, true);
+        assert.strictEqual((await pasaPermiso("post", "/:id/deshacer-salida", u)).pasa, true);
         for (const [m, p] of [["post", "/"], ["put", "/:id"], ["post", "/:id/anular"], ["post", "/:id/ventas"], ["delete", "/:id/ventas/:ventaId"]]) {
           const r = await pasaPermiso(m, p, u);
           assert.strictEqual(r.pasa, false, `${m} ${p}`);
@@ -642,6 +671,7 @@ const db = require("../config/db");
         assert.strictEqual((await pasaPermiso("post", "/:id/salida", u)).status, 403);
         assert.strictEqual((await pasaPermiso("post", "/:id/recepcion", u)).status, 403);
         assert.strictEqual((await pasaPermiso("post", "/salida-directa", u)).status, 403);
+        assert.strictEqual((await pasaPermiso("post", "/:id/deshacer-salida", u)).status, 403);
       });
       await t("solo lectura y sin permisos", async () => {
         assert.strictEqual((await pasaPermiso("get", "/", user("consulta"))).pasa, true);

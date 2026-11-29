@@ -23,6 +23,7 @@ import {
   getReparto,
   confirmarSalida,
   confirmarRecepcion,
+  deshacerSalida,
   getVentasDisponibles,
   getResumenCarga,
   salidaDirecta,
@@ -57,6 +58,11 @@ type Modo = "salida" | "recepcion";
 const msg = (e: unknown, fallback: string) =>
   (e as { message?: string })?.message || fallback;
 const REFRESCO_MS = 30000;
+// Minutos en que una salida se puede deshacer (api: VENTANA_DESHACER_MIN en
+// reparto.model; el servidor es el que manda).
+const VENTANA_DESHACER_MIN = 15;
+const puedeDeshacer = (salidaEn: string | null) =>
+  Boolean(salidaEn) && Date.now() - new Date(salidaEn!).getTime() < VENTANA_DESHACER_MIN * 60_000;
 
 function TarjetaReparto({ r, onClick }: { r: Reparto; onClick: () => void }) {
   return (
@@ -98,6 +104,8 @@ const casillaCls = (estado: "si" | "no" | "algunas") =>
 function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
   const limiteAtraso = sumarDias(hoyISO(), -DIAS_ATRASO);
   const [ventas, setVentas] = useState<VentaDisponible[]>([]);
+  // Repartos en ruta (sin recibir), para avisar antes de otra salida del mismo vehículo.
+  const [enRuta, setEnRuta] = useState<Reparto[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<number | null>(null);
@@ -119,8 +127,12 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
     try {
       // Todas las pendientes: las viejas de antes de los repartos se
       // cerraron con scripts/cerrar_envios_pendientes.js.
-      const data = await getVentasDisponibles({});
+      const [data, rutas] = await Promise.all([
+        getVentasDisponibles({}),
+        getRepartos({ estado: "EN_RUTA" }).catch(() => [] as Reparto[]),
+      ]);
       setVentas(data);
+      setEnRuta(rutas);
       // Lo marcado que ya salió (otra tablet) o cambió de vehículo se desmarca.
       const ids = new Set(data.map((v) => v.venta_id));
       setSel((prev) => new Set([...prev].filter((id) => ids.has(id))));
@@ -227,6 +239,10 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
   const chofer = activo(elegido ?? propuesto ?? "");
   const choferId = chofer?.usuario_id ?? "";
   const sinChoferEnFlota = asignados !== undefined && choferes.length > 0 && !propuesto;
+  const enRutaDelVehiculo = actual ? enRuta.filter((r) => r.vehiculo_id === actual.id) : [];
+  const textoEnRuta = enRutaDelVehiculo
+    .map((r) => `#${r.id}${r.salida_en ? ` (salió ${formatFechaHora(r.salida_en)})` : ""}`)
+    .join(", ");
 
   const marcar = (ids: number[], valor: boolean) =>
     setSel((prev) => {
@@ -274,7 +290,10 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
       title: `¿Confirmar la salida de ${actual.chapa}?`,
       html:
         `Salen <b>${marcadas.length}</b> venta(s) y <b>${formatMiles(cajasMarcadas)}</b> caja(s) retornable(s).<br>` +
-        `Chofer: <b>${chofer ? nombreChofer(chofer) : "sin asignar"}</b>`,
+        `Chofer: <b>${chofer ? nombreChofer(chofer) : "sin asignar"}</b>` +
+        (enRutaDelVehiculo.length
+          ? `<br><br><span style="color:#b45309">Ojo: ${actual.chapa} todavía tiene en ruta el reparto ${textoEnRuta}, sin recibir.</span>`
+          : ""),
       icon: "question",
       showCancelButton: true,
       confirmButtonText: "Confirmar salida",
@@ -295,7 +314,9 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
       const r = await Swal.fire({
         icon: "success",
         title: "Salida confirmada",
-        text: `Reparto #${id}. Al volver, aparece en "Llegan (recepción)".`,
+        text:
+          `Reparto #${id}. Al volver, aparece en "Llegan (recepción)". ` +
+          `Si se equivocó, puede deshacerla desde ahí en los próximos ${VENTANA_DESHACER_MIN} minutos.`,
         showConfirmButton: Boolean(det),
         confirmButtonText: "Imprimir hoja de carga",
         showCancelButton: true,
@@ -303,7 +324,15 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
       });
       if (r.isConfirmed && det) imprimirHojaDeCarga(det);
     } catch (e) {
-      Swal.fire("No se pudo confirmar", msg(e, "Error al confirmar la salida"), "error");
+      // Recarga ya (sin esperar el refresco): lo que salió en otra tablet o
+      // cambió de vehículo se desmarca solo.
+      await cargar(true);
+      Swal.fire(
+        "No se pudo confirmar",
+        `${msg(e, "Error al confirmar la salida").replace(/\s*Actualice la lista\.?\s*$/, "")} ` +
+          "La lista ya se actualizó: revise lo marcado.",
+        "error",
+      );
     } finally {
       setSaving(false);
     }
@@ -437,6 +466,13 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
               </p>
             )}
           </div>
+
+          {enRutaDelVehiculo.length > 0 && (
+            <div role="alert" className="rounded-xl border border-warning-600 bg-warning-50 p-3 text-base text-warning-700">
+              {actual!.chapa} todavía tiene en ruta el reparto {textoEnRuta}, sin recibir. Si es un segundo viaje,
+              reciba el primero cuando vuelva; si fue una salida equivocada, deshágala desde «Llegan (recepción)».
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-3">
             <div className="relative flex-1 min-w-56">
@@ -960,6 +996,28 @@ export default function ControlRepartosPage() {
     }
   };
 
+  // Salida equivocada: el reparto se anula y sus ventas vuelven a la pestaña del vehículo.
+  const deshacer = async (d: RepartoDetalle) => {
+    const ok = await Swal.fire({
+      title: `¿Deshacer la salida de ${d.vehiculo_chapa}?`,
+      html:
+        `El reparto #${d.id} se anula y sus <b>${d.ventas.length}</b> venta(s) vuelven a pendientes ` +
+        `en la pestaña del vehículo, para marcarlas de nuevo.`,
+      icon: "warning",
+      showCancelButton: true,
+      confirmButtonText: "Deshacer salida",
+      cancelButtonText: "Cancelar",
+    });
+    if (!ok.isConfirmed) return;
+    try {
+      await deshacerSalida(d.id);
+      setDet(null);
+      Swal.fire({ icon: "success", title: "Salida deshecha", timer: 1500, showConfirmButton: false });
+    } catch (e) {
+      Swal.fire("No se pudo deshacer", msg(e, "Error al deshacer la salida"), "error");
+    }
+  };
+
   if (!puedeLeer) return <PermissionDenied />;
 
   if (det) {
@@ -972,12 +1030,19 @@ export default function ControlRepartosPage() {
         >
           <ArrowLeftIcon className="h-6 w-6" /> Volver
         </button>
-        <div className="mb-6">
-          <h1 className="text-3xl font-bold text-text">{det.vehiculo_chapa}</h1>
-          <p className="text-lg text-text-muted">
-            {det.chofer_nombre ?? "Sin chofer asignado"} · Reparto #{det.id} · {formatFecha(det.fecha)} ·{" "}
-            {det.ventas.length} venta(s)
-          </p>
+        <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="text-3xl font-bold text-text">{det.vehiculo_chapa}</h1>
+            <p className="text-lg text-text-muted">
+              {det.chofer_nombre ?? "Sin chofer asignado"} · Reparto #{det.id} · {formatFecha(det.fecha)} ·{" "}
+              {det.ventas.length} venta(s)
+            </p>
+          </div>
+          {puedeEditar && det.estado === "EN_RUTA" && puedeDeshacer(det.salida_en) && (
+            <Button variant="danger" onClick={() => deshacer(det)}>
+              Deshacer salida
+            </Button>
+          )}
         </div>
         {!puedeEditar ? (
           <p className="text-text-muted">No tiene permiso para confirmar.</p>

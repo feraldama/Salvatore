@@ -121,6 +121,16 @@ exports.salidaDirecta = async (req, res) => {
   }
 };
 
+exports.deshacerSalida = async (req, res) => {
+  try {
+    const n = await Reparto.deshacerSalida(req.empresaId, req.params.id);
+    console.log(`reparto #${req.params.id}: salida deshecha por ${usuarioDe(req) ?? "?"} (${n} ventas vuelven a pendientes)`);
+    res.json({ message: "Salida deshecha", ventas: n });
+  } catch (err) {
+    fail(res, err, "deshacerSalida");
+  }
+};
+
 exports.confirmarRecepcion = async (req, res) => {
   try {
     const result = await Reparto.confirmarRecepcion(

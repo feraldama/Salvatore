@@ -217,6 +217,16 @@ export const confirmarSalida = async (id: number) => {
   }
 };
 
+// Ruteador: deshace una salida equivocada (primeros minutos, antes de recibir).
+// El reparto se anula y sus ventas vuelven a pendientes.
+export const deshacerSalida = async (id: number) => {
+  try {
+    await api.post(`/repartos/${id}/deshacer-salida`);
+  } catch (error) {
+    throw fail(error, "Error al deshacer la salida");
+  }
+};
+
 export const confirmarRecepcion = async (
   id: number,
   cajas: { tipo_caja: string; cajas_recibidas: number }[],
