@@ -288,6 +288,30 @@ const db = require("../config/db");
       await expectErr(R.salidaDirecta(EMP, { vehiculo_id: v1, venta_ids: [ven4] }, "rut"), 409);
     });
 
+    console.log("Cierre de envíos pendientes viejos (fecha de corte)");
+    await t("cierre: simula por defecto, cierra solo pendientes sin reparto anteriores al corte", async () => {
+      // Fechas muy viejas: el corte no alcanza a ninguna venta real.
+      const vieja = await mkVenta([[pA, 1, "C"]]);
+      const delCorte = await mkVenta([[pA, 1, "C"]]);
+      const viejaEnReparto = await mkVenta([[pA, 1, "C"]]);
+      await q("UPDATE venta SET VentaFecha='1999-12-30' WHERE VentaId IN (?, ?)", [vieja, viejaEnReparto]);
+      await q("UPDATE venta SET VentaFecha='2000-01-01' WHERE VentaId=?", [delCorte]);
+      const rv = await R.create(EMP, { vehiculo_id: v1 }, "x");
+      await R.asignarVentas(EMP, rv, [viejaEnReparto]);
+      await expectErr(R.cerrarPendientesViejos({ antes: "01/01/2000" }), 400, /fecha/i);
+      const sim = await R.cerrarPendientesViejos({ antes: "2000-01-01" });
+      assert.strictEqual(sim.aplicado, false);
+      assert.strictEqual(sim.cantidad, 1, JSON.stringify(sim));
+      assert.strictEqual((await q("SELECT estado FROM venta_envio WHERE venta_id=?", [vieja]))[0].estado, "PENDIENTE");
+      const r = await R.cerrarPendientesViejos({ antes: "2000-01-01", aplicar: true });
+      assert.deepStrictEqual([r.aplicado, r.cantidad], [true, 1]);
+      const est = async (id) => (await q("SELECT estado, entregado_en FROM venta_envio WHERE venta_id=?", [id]))[0];
+      assert.deepStrictEqual(await est(vieja), { estado: "ENTREGADO", entregado_en: null });
+      assert.strictEqual((await est(delCorte)).estado, "PENDIENTE");
+      assert.strictEqual((await est(viejaEnReparto)).estado, "PENDIENTE");
+      await R.anular(EMP, rv);
+    });
+
     console.log("Ventas de un reparto que ya salió");
     await t("borrar venta de reparto en ruta bloqueado", async () => {
       const res = fakeRes();

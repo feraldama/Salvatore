@@ -68,9 +68,11 @@ function TarjetaReparto({ r, onClick }: { r: Reparto; onClick: () => void }) {
 // ── Salida por vehículo (pestañas) ─────────────────────────────────────────
 const nombreChofer = (c: Chofer) => `${c.nombre} ${c.apellido ?? ""}`.trim();
 
+// Una venta pendiente vendida hace más de DIAS_ATRASO días se resalta.
+const DIAS_ATRASO = 2;
+
 function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
-  const [desde, setDesde] = useState(sumarDias(hoyISO(), -7));
-  const [hasta, setHasta] = useState(hoyISO());
+  const limiteAtraso = sumarDias(hoyISO(), -DIAS_ATRASO);
   const [ventas, setVentas] = useState<VentaDisponible[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -88,7 +90,9 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
       if (!silencioso) setLoading(true);
       setError(null);
       try {
-        const data = await getVentasDisponibles({ desde, hasta });
+        // Todas las pendientes: las viejas de antes de los repartos se
+        // cerraron con scripts/cerrar_envios_pendientes.js.
+        const data = await getVentasDisponibles({});
         setVentas(data);
         // Lo marcado que ya salió (otra tablet) o cambió de vehículo se desmarca.
         const ids = new Set(data.map((v) => v.venta_id));
@@ -99,7 +103,7 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
         setLoading(false);
       }
     },
-    [desde, hasta],
+    [],
   );
 
   useEffect(() => {
@@ -207,17 +211,6 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
 
   return (
     <div className="space-y-4 pb-28">
-      <div className="grid grid-cols-2 gap-3">
-        <label className="block">
-          <span className="block text-sm text-text-muted mb-1">Ventas desde</span>
-          <input type="date" value={desde} onChange={(e) => setDesde(e.target.value)} className={filtroCls} />
-        </label>
-        <label className="block">
-          <span className="block text-sm text-text-muted mb-1">Hasta</span>
-          <input type="date" value={hasta} onChange={(e) => setHasta(e.target.value)} className={filtroCls} />
-        </label>
-      </div>
-
       {loading ? (
         <LoadingState fullPage={false} />
       ) : error ? (
@@ -225,7 +218,7 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
       ) : !actual ? (
         <EmptyState
           title="No hay ventas de envío pendientes"
-          description="Pruebe con otro rango de fechas. La lista se actualiza sola cada 30 segundos."
+          description="La lista se actualiza sola cada 30 segundos."
         />
       ) : (
         <>
@@ -311,6 +304,11 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
                     <span className="block text-lg font-semibold text-text truncate">{v.cliente ?? "Sin cliente"}</span>
                     <span className="block text-base text-text-muted">
                       Venta #{v.venta_id} · {formatFecha(v.venta_fecha)} · Gs. {formatMiles(v.venta_total)}
+                      {String(v.venta_fecha).slice(0, 10) < limiteAtraso && (
+                        <span className="ml-2 rounded-md bg-warning-50 px-2 py-0.5 text-sm font-semibold text-warning-700">
+                          Atrasada
+                        </span>
+                      )}
                     </span>
                   </span>
                   <span className="text-right shrink-0">

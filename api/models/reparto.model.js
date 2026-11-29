@@ -429,7 +429,7 @@ const Reparto = {
          LEFT JOIN clientes c ON c.ClienteId = v.ClienteId
         WHERE ${cond.join(" AND ")}
         ORDER BY v.VentaFecha DESC, v.VentaId DESC
-        LIMIT 500`,
+        LIMIT 2000`,
       params
     );
     return rows;
@@ -497,6 +497,54 @@ const Reparto = {
         [r.id, Number(ventaId)]
       );
       if (!res.affectedRows) throw negocio(404, "La venta no está en este reparto");
+    }),
+
+  // Cierre de envíos viejos (scripts/cerrar_envios_pendientes.js): las
+  // ventas de envío de antes de los repartos quedaron PENDIENTE para siempre
+  // aunque se entregaron. Pasa a ENTREGADO las PENDIENTE sin reparto con
+  // VentaFecha anterior a `antes` (aaaa-mm-dd). entregado_en queda NULL: así
+  // se distinguen de las entregadas por una recepción. Sin `aplicar` solo
+  // cuenta (simulación).
+  cerrarPendientesViejos: async ({ antes, empresaId, aplicar = false } = {}) =>
+    enTransaccion(async (conn) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(antes || ""))) {
+        throw negocio(400, "Fecha de corte inválida (use aaaa-mm-dd)");
+      }
+      const cond = [
+        "e.estado = 'PENDIENTE'",
+        "e.reparto_id IS NULL",
+        "v.VentaFecha < ?::date",
+      ];
+      const params = [antes];
+      if (empresaId != null) {
+        cond.push("v.EmpresaId = ?");
+        params.push(Number(empresaId));
+      }
+      const [porVehiculo] = await conn.query(
+        `SELECT fv.chapa, COUNT(*)::int AS cantidad,
+                MIN(v.VentaFecha)::date AS desde, MAX(v.VentaFecha)::date AS hasta
+           FROM venta_envio e
+           JOIN venta v ON v.VentaId = e.venta_id
+           JOIN flota_vehiculo fv ON fv.id = e.vehiculo_id
+          WHERE ${cond.join(" AND ")}
+          GROUP BY fv.chapa
+          ORDER BY fv.chapa`,
+        params
+      );
+      const cantidad = porVehiculo.reduce((a, x) => a + x.cantidad, 0);
+      if (aplicar && cantidad) {
+        const [res] = await conn.query(
+          `UPDATE venta_envio e
+              SET estado = 'ENTREGADO'
+             FROM venta v
+            WHERE v.VentaId = e.venta_id AND ${cond.join(" AND ")}`,
+          params
+        );
+        if (res.affectedRows !== cantidad) {
+          throw negocio(409, "Las ventas cambiaron mientras se cerraban; vuelva a intentar");
+        }
+      }
+      return { aplicado: Boolean(aplicar), cantidad, porVehiculo };
     }),
 
   // Ruteador: confirma la salida de un reparto armado en oficina.
