@@ -21,6 +21,7 @@ import {
   getRepartos,
   getReparto,
   getVentasDisponibles,
+  textoSalida,
   createReparto,
   updateReparto,
   anularReparto,
@@ -655,7 +656,7 @@ function RepartoDetalleModal({
         open={open}
         onClose={onClose}
         size="6xl"
-        title={det ? `Reparto #${det.id}` : "Reparto"}
+        title={det ? `Reparto #${det.id}${det.nro_salida != null ? ` · ${textoSalida(det.nro_salida)}` : ""}` : "Reparto"}
         footer={
           det && (
             <>
@@ -1023,7 +1024,12 @@ export default function RepartosPage() {
                 >
                   <td className="p-3 font-medium">#{r.id}</td>
                   <td className="p-3">{formatFecha(r.fecha)}</td>
-                  <td className="p-3">{r.vehiculo_chapa}</td>
+                  <td className="p-3">
+                    {r.vehiculo_chapa}
+                    {r.nro_salida != null && (
+                      <span className="text-text-muted whitespace-nowrap"> · {textoSalida(r.nro_salida)}</span>
+                    )}
+                  </td>
                   <td className="p-3">{r.chofer_nombre ?? "—"}</td>
                   <td className="p-3 text-right">
                     {formatMiles(r.cantidad_ventas)}

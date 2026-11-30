@@ -316,6 +316,27 @@ const db = require("../config/db");
       assert.strictEqual((await R.getById(EMP, ridDirecta)).estado, "EN_RUTA");
     });
 
+    await t("número de salida: 1ª, 2ª… del vehículo en el día, sin contar armados ni anulados", async () => {
+      const va = await mkVenta([[pA, 1, "C"]]);
+      const vb = await mkVenta([[pA, 1, "C"]]);
+      const vc = await mkVenta([[pA, 1, "C"]]);
+      const a = await R.salidaDirecta(EMP, { vehiculo_id: v1, venta_ids: [va] }, "rut");
+      const b = await R.salidaDirecta(EMP, { vehiculo_id: v1, venta_ids: [vb] }, "rut");
+      const na = (await R.getById(EMP, a)).nro_salida;
+      assert(na >= 1, `nro_salida de a: ${na}`);
+      assert.strictEqual((await R.getById(EMP, b)).nro_salida, na + 1);
+      const lista = await R.list(EMP, { estado: "EN_RUTA" });
+      assert.strictEqual(lista.find((r) => r.id === b).nro_salida, na + 1);
+      const armado = await R.create(EMP, { vehiculo_id: v1 }, "ofi");
+      assert.strictEqual((await R.getById(EMP, armado)).nro_salida, null);
+      // An undone salida stops counting: the next one takes its place.
+      await R.deshacerSalida(EMP, b);
+      assert.strictEqual((await R.getById(EMP, b)).nro_salida, null);
+      const c = await R.salidaDirecta(EMP, { vehiculo_id: v1, venta_ids: [vc] }, "rut");
+      assert.strictEqual((await R.getById(EMP, c)).nro_salida, na + 1);
+      await R.anular(EMP, armado);
+    });
+
     const chofer2 = (await q("SELECT TRIM(usuarioid) AS id FROM usuario WHERE TRIM(usuarioid) <> ? ORDER BY usuarioid LIMIT 1", [chofer]))[0].id;
     await t("cambiar chofer: validaciones y solo ARMADO o EN_RUTA", async () => {
       await expectErr(R.cambiarChofer(EMP, ridDirecta, ""), 400, /chofer/i);
