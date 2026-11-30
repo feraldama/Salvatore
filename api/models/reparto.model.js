@@ -637,6 +637,23 @@ const Reparto = {
   // mal elegido) dentro de los VENTANA_DESHACER_MIN minutos y antes de la
   // recepción. El reparto queda ANULADO y sus ventas vuelven a PENDIENTE, sin
   // chofer (se lo puso la salida), en su vehículo, listas para otra salida.
+  // Ruteador: cambia el chofer de un reparto que todavía no se recibió (p. ej.
+  // salió sin chofer o lo reemplazaron a último momento). En ruta también
+  // actualiza sus ventas, que guardan quién las llevó.
+  cambiarChofer: async (empresaId, id, choferId) =>
+    enTransaccion(async (conn) => {
+      const r = await lockReparto(conn, empresaId, id, ["ARMADO", "EN_RUTA"]);
+      const chofer = await resolverUsuarioId(conn, choferId);
+      if (!chofer) throw negocio(400, "Seleccione el chofer");
+      await conn.query(`UPDATE reparto SET chofer_id = ? WHERE id = ?`, [chofer, r.id]);
+      if (r.estado === "EN_RUTA") {
+        await conn.query(
+          `UPDATE venta_envio SET chofer_id = ? WHERE reparto_id = ? AND estado = 'EN_RUTA'`,
+          [chofer, r.id]
+        );
+      }
+    }),
+
   deshacerSalida: async (empresaId, id) =>
     enTransaccion(async (conn) => {
       const r = await lockReparto(conn, empresaId, id, ["EN_RUTA"]);
