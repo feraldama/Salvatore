@@ -476,6 +476,19 @@ exports.createCompra = async (req, res) => {
   }
 };
 
+exports.cambiarProveedor = async (req, res) => {
+  try {
+    const anterior = await Compra.getById(req.params.id, req.empresaId);
+    const compra = await Compra.cambiarProveedor(req.params.id, req.body?.ProveedorId, req.empresaId);
+    console.log(
+      `compra #${req.params.id}: proveedor ${anterior?.ProveedorId ?? "?"} -> ${compra.ProveedorId} por ${req.user?.id ?? "?"}`
+    );
+    res.json({ success: true, data: compra });
+  } catch (error) {
+    sendError(res, error, error?.status || 500, "Error al cambiar el proveedor");
+  }
+};
+
 exports.updateCompra = async (req, res) => {
   try {
     const { id } = req.params;
