@@ -648,6 +648,41 @@ const Reparto = {
   // mal elegido) dentro de los VENTANA_DESHACER_MIN minutos y antes de la
   // recepción. El reparto queda ANULADO y sus ventas vuelven a PENDIENTE, sin
   // chofer (se lo puso la salida), en su vehículo, listas para otra salida.
+  // Ruteador: suma ventas pendientes del vehículo a un reparto que ya salió
+  // (un cliente o ticket de último momento). Quedan EN_RUTA con el chofer del
+  // reparto y sus cajas se suman a las congeladas, así la recepción espera
+  // también las de ellas. Todo o nada.
+  agregarVentasEnRuta: async (empresaId, id, ventaIds) =>
+    enTransaccion(async (conn) => {
+      const r = await lockReparto(conn, empresaId, id, ["EN_RUTA"]);
+      const ids = idsDeVentas(ventaIds);
+      await asignarEn(conn, empresaId, r, ids, { soloDelVehiculo: true });
+      await conn.query(
+        `UPDATE venta_envio SET estado = 'EN_RUTA', chofer_id = COALESCE(?, chofer_id)
+          WHERE venta_id = ANY(?::int[])`,
+        [r.chofer_id, ids]
+      );
+      const [cajas] = await conn.query(
+        `SELECT p.ProductoTipoCaja AS tipo_caja, SUM(vp.VentaProductoCantidad)::int AS cajas
+           FROM ventaproducto vp
+           JOIN producto p ON p.ProductoId = vp.ProductoId
+          WHERE vp.VentaId = ANY(?::int[])
+            AND vp.VentaProductoUnitario = 'C'
+            AND p.ProductoTipoCaja IS NOT NULL
+          GROUP BY p.ProductoTipoCaja`,
+        [ids]
+      );
+      for (const c of cajas) {
+        await conn.query(
+          `INSERT INTO reparto_caja (reparto_id, tipo_caja, cajas_salida) VALUES (?, ?, ?)
+           ON CONFLICT (reparto_id, tipo_caja)
+           DO UPDATE SET cajas_salida = reparto_caja.cajas_salida + EXCLUDED.cajas_salida`,
+          [r.id, c.tipo_caja, c.cajas]
+        );
+      }
+      return ids.length;
+    }),
+
   // Ruteador: cambia el chofer de un reparto que todavía no se recibió (p. ej.
   // salió sin chofer o lo reemplazaron a último momento). En ruta también
   // actualiza sus ventas, que guardan quién las llevó.

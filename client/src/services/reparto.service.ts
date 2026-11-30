@@ -224,6 +224,14 @@ export const confirmarSalida = async (id: number) => {
 // "2ª salida" for the vehicle's trip number of the day.
 export const textoSalida = (n: number) => `${n}ª salida`;
 
+export const agregarVentasEnRuta = async (id: number, ventaIds: number[]) => {
+  try {
+    await api.post(`/repartos/${id}/agregar-ventas`, { venta_ids: ventaIds });
+  } catch (error) {
+    throw fail(error, "Error al agregar las ventas");
+  }
+};
+
 export const cambiarChofer = async (id: number, choferId: string) => {
   try {
     await api.post(`/repartos/${id}/chofer`, { chofer_id: choferId });

@@ -337,6 +337,43 @@ const db = require("../config/db");
       await R.anular(EMP, armado);
     });
 
+    await t("agregar ventas en ruta: validaciones, todo o nada", async () => {
+      const vx = await mkVenta([[pA, 1, "C"]]);
+      const vy = await mkVenta([[pA, 1, "C"]]);
+      const rx = await R.salidaDirecta(EMP, { vehiculo_id: v1, chofer_id: chofer, venta_ids: [vx] }, "rut");
+      const armado = await R.create(EMP, { vehiculo_id: v1 }, "ofi");
+      await expectErr(R.agregarVentasEnRuta(EMP, armado, [vy]), 409, /ARMADO/);
+      await expectErr(R.agregarVentasEnRuta(2, rx, [vy]), 404);
+      await expectErr(R.agregarVentasEnRuta(EMP, rx, []), 400, /al menos una venta/);
+      await expectErr(R.agregarVentasEnRuta(EMP, rx, [vy, vx]), 409, /no está disponible/);
+      if (vOtro) {
+        const vz = await mkVenta([[pA, 1, "C"]]);
+        await q("UPDATE venta_envio SET vehiculo_id=? WHERE venta_id=?", [vOtro, vz]);
+        await expectErr(R.agregarVentasEnRuta(EMP, rx, [vy, vz]), 409, /otro vehículo|no está disponible/);
+      }
+      const e = await q("SELECT reparto_id, estado FROM venta_envio WHERE venta_id=?", [vy]);
+      assert.deepStrictEqual([e[0].reparto_id, e[0].estado], [null, "PENDIENTE"]);
+      await R.anular(EMP, armado);
+    });
+    await t("agregar ventas en ruta: quedan en ruta con el chofer y suman sus cajas", async () => {
+      const vx = await mkVenta([[pA, 2, "C"]]);
+      const rx = await R.salidaDirecta(EMP, { vehiculo_id: v1, chofer_id: chofer, venta_ids: [vx] }, "rut");
+      const cajas = async () =>
+        Object.fromEntries((await q("SELECT tipo_caja, cajas_salida FROM reparto_caja WHERE reparto_id=?", [rx])).map((c) => [c.tipo_caja, c.cajas_salida]));
+      const antes = await cajas();
+      // pA is COCA, pB 710_ROJO, pC has no crate type (not counted); units do not count.
+      const vn = await mkVenta([[pA, 3, "C"], [pA, 5, "U"], [pB, 1, "C"], [pC, 4, "C"]]);
+      assert.strictEqual(await R.agregarVentasEnRuta(EMP, rx, [vn, vn]), 1);
+      const env = await q("SELECT estado, reparto_id, TRIM(chofer_id) AS chofer FROM venta_envio WHERE venta_id=?", [vn]);
+      assert.deepStrictEqual([env[0].estado, env[0].reparto_id, env[0].chofer], ["EN_RUTA", rx, chofer]);
+      const despues = await cajas();
+      assert.deepStrictEqual(antes, { COCA: 2 });
+      assert.deepStrictEqual(despues, { COCA: 5, "710_ROJO": 1 });
+      const g = await R.getById(EMP, rx);
+      assert.strictEqual(g.estado, "EN_RUTA");
+      assert(g.ventas.some((v) => v.venta_id === vn));
+    });
+
     const chofer2 = (await q("SELECT TRIM(usuarioid) AS id FROM usuario WHERE TRIM(usuarioid) <> ? ORDER BY usuarioid LIMIT 1", [chofer]))[0].id;
     await t("cambiar chofer: validaciones y solo ARMADO o EN_RUTA", async () => {
       await expectErr(R.cambiarChofer(EMP, ridDirecta, ""), 400, /chofer/i);
@@ -702,6 +739,7 @@ const db = require("../config/db");
         assert.strictEqual((await pasaPermiso("post", "/:id/recepcion", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/:id/deshacer-salida", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/:id/chofer", u)).pasa, true);
+        assert.strictEqual((await pasaPermiso("post", "/:id/agregar-ventas", u)).pasa, true);
         for (const [m, p] of [["post", "/"], ["put", "/:id"], ["post", "/:id/anular"], ["post", "/:id/ventas"], ["delete", "/:id/ventas/:ventaId"]]) {
           const r = await pasaPermiso(m, p, u);
           assert.strictEqual(r.pasa, false, `${m} ${p}`);
@@ -718,6 +756,7 @@ const db = require("../config/db");
         assert.strictEqual((await pasaPermiso("post", "/salida-directa", u)).status, 403);
         assert.strictEqual((await pasaPermiso("post", "/:id/deshacer-salida", u)).status, 403);
         assert.strictEqual((await pasaPermiso("post", "/:id/chofer", u)).status, 403);
+        assert.strictEqual((await pasaPermiso("post", "/:id/agregar-ventas", u)).status, 403);
       });
       await t("solo lectura y sin permisos", async () => {
         assert.strictEqual((await pasaPermiso("get", "/", user("consulta"))).pasa, true);
