@@ -16,7 +16,7 @@ export function imprimirHojaDeCarga(r: RepartoDetalle) {
   const totalCajas = r.cajas.reduce((a, c) => a + c.cajas_salida, 0);
   const html = `<!doctype html>
 <html lang="es"><head><meta charset="utf-8">
-<title>Hoja de carga — Reparto #${r.id}</title>
+<title>Hoja de carga — Reparto #${r.id}${r.nro_salida != null ? ` (${r.nro_salida}ª salida)` : ""}</title>
 <style>
   body { font-family: Arial, sans-serif; font-size: 12px; color: #111; margin: 16px; }
   h1 { font-size: 18px; margin: 0 0 4px; }
@@ -30,7 +30,7 @@ export function imprimirHojaDeCarga(r: RepartoDetalle) {
   .firma { margin-top: 48px; display: flex; gap: 48px; }
   .firma div { flex: 1; border-top: 1px solid #111; padding-top: 4px; text-align: center; }
 </style></head><body>
-<h1>Hoja de carga — Reparto #${r.id}</h1>
+<h1>Hoja de carga — Reparto #${r.id}${r.nro_salida != null ? ` · ${r.vehiculo_chapa}, ${r.nro_salida}ª salida del día` : ""}</h1>
 <div class="meta">
   <div><b>Fecha</b>${esc(formatFecha(r.fecha))}</div>
   <div><b>Vehículo</b>${esc(r.vehiculo_chapa)}</div>

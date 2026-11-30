@@ -53,7 +53,18 @@ const CAB_SELECT = `
           END)::int AS cajas_salida,
          (SELECT SUM(rc.cajas_recibidas)
             FROM reparto_caja rc WHERE rc.reparto_id = r.id)::int AS cajas_recibidas,
-         EXISTS (${CON_DIFERENCIA_SQL}) AS con_diferencia
+         EXISTS (${CON_DIFERENCIA_SQL}) AS con_diferencia,
+         -- 1st, 2nd... trip of the vehicle that day, by departure time. Only
+         -- repartos that left count (not ARMADO), and an undone one (ANULADO) not.
+         (CASE WHEN r.salida_en IS NOT NULL AND r.estado <> 'ANULADO' THEN
+            (SELECT COUNT(*) FROM reparto r2
+              WHERE r2.empresa_id = r.empresa_id
+                AND r2.vehiculo_id = r.vehiculo_id
+                AND r2.fecha = r.fecha
+                AND r2.estado <> 'ANULADO'
+                AND r2.salida_en IS NOT NULL
+                AND (r2.salida_en < r.salida_en OR (r2.salida_en = r.salida_en AND r2.id <= r.id)))
+          END)::int AS nro_salida
     FROM reparto r
     JOIN flota_vehiculo fv ON fv.id = r.vehiculo_id
     LEFT JOIN usuario u ON u.usuarioid = r.chofer_id`;

@@ -45,6 +45,8 @@ export interface Reparto {
   recepcion_observacion: string | null;
   cantidad_ventas: number;
   total_ventas: number;
+  /** 1st, 2nd... trip of the vehicle that day (null if it has not left or was undone). */
+  nro_salida: number | null;
   /** Ventas que volvieron sin entregar (ya no cuentan en cantidad_ventas). */
   ventas_no_entregadas: number;
   /** Cajas retornables: calculadas en vivo si está ARMADO, congeladas después. */
@@ -219,6 +221,9 @@ export const confirmarSalida = async (id: number) => {
 
 // Ruteador: deshace una salida equivocada (primeros minutos, antes de recibir).
 // El reparto se anula y sus ventas vuelven a pendientes.
+// "2ª salida" for the vehicle's trip number of the day.
+export const textoSalida = (n: number) => `${n}ª salida`;
+
 export const cambiarChofer = async (id: number, choferId: string) => {
   try {
     await api.post(`/repartos/${id}/chofer`, { chofer_id: choferId });

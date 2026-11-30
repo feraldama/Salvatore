@@ -25,6 +25,7 @@ import {
   confirmarRecepcion,
   deshacerSalida,
   cambiarChofer,
+  textoSalida,
   getVentasDisponibles,
   getResumenCarga,
   salidaDirecta,
@@ -74,7 +75,12 @@ function TarjetaReparto({ r, onClick }: { r: Reparto; onClick: () => void }) {
       <div className="flex items-center gap-3">
         <TruckIcon className="h-9 w-9 text-brand-700 shrink-0" />
         <div className="min-w-0">
-          <div className="text-2xl font-bold text-text">{r.vehiculo_chapa}</div>
+          <div className="text-2xl font-bold text-text">
+            {r.vehiculo_chapa}
+            {r.nro_salida != null && (
+              <span className="ml-2 text-brand-700">· {textoSalida(r.nro_salida)}</span>
+            )}
+          </div>
           <div className="text-base text-text-muted truncate">{r.chofer_nombre ?? "Sin chofer asignado"}</div>
         </div>
       </div>
@@ -111,6 +117,8 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
   const [ventas, setVentas] = useState<VentaDisponible[]>([]);
   // Repartos en ruta (sin recibir), para avisar antes de otra salida del mismo vehículo.
   const [enRuta, setEnRuta] = useState<Reparto[]>([]);
+  // Today's repartos, to number the next trip of each vehicle (1ª, 2ª salida...).
+  const [deHoy, setDeHoy] = useState<Reparto[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<number | null>(null);
@@ -133,12 +141,14 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
     try {
       // Todas las pendientes: las viejas de antes de los repartos se
       // cerraron con scripts/cerrar_envios_pendientes.js.
-      const [data, rutas] = await Promise.all([
+      const [data, rutas, hoy] = await Promise.all([
         getVentasDisponibles({}),
         getRepartos({ estado: "EN_RUTA" }).catch(() => [] as Reparto[]),
+        getRepartos({ desde: hoyISO(), hasta: hoyISO() }).catch(() => [] as Reparto[]),
       ]);
       setVentas(data);
       setEnRuta(rutas);
+      setDeHoy(hoy);
       // Lo marcado que ya salió (otra tablet) o cambió de vehículo se desmarca.
       const ids = new Set(data.map((v) => v.venta_id));
       setSel((prev) => new Set([...prev].filter((id) => ids.has(id))));
@@ -251,6 +261,9 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
   const choferId = chofer?.usuario_id ?? "";
   const sinChoferEnFlota = asignados !== undefined && choferes.length > 0 && !propuesto;
   const enRutaDelVehiculo = actual ? enRuta.filter((r) => r.vehiculo_id === actual.id) : [];
+  const proximaSalida = actual
+    ? deHoy.filter((r) => r.vehiculo_id === actual.id && r.nro_salida != null).length + 1
+    : 1;
   const textoEnRuta = enRutaDelVehiculo
     .map((r) => `#${r.id}${r.salida_en ? ` (salió ${formatFechaHora(r.salida_en)})` : ""}`)
     .join(", ");
@@ -298,7 +311,7 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
   const confirmar = async () => {
     if (!actual || !marcadas.length) return;
     const ok = await Swal.fire({
-      title: `¿Confirmar la salida de ${actual.chapa}?`,
+      title: `¿Confirmar la ${textoSalida(proximaSalida)} de ${actual.chapa}?`,
       html:
         `Salen <b>${clientesMarcados}</b> cliente(s): <b>${marcadas.length}</b> venta(s) y ` +
         `<b>${formatMiles(cajasMarcadas)}</b> caja(s) retornable(s).<br>` +
@@ -325,7 +338,7 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
       const det = await getReparto(id).catch(() => null);
       const r = await Swal.fire({
         icon: "success",
-        title: "Salida confirmada",
+        title: det?.nro_salida != null ? `${textoSalida(det.nro_salida)} de ${det.vehiculo_chapa} confirmada` : "Salida confirmada",
         text:
           `Reparto #${id}. Al volver, aparece en "Llegan (recepción)". ` +
           `Si se equivocó, puede deshacerla desde ahí en los próximos ${VENTANA_DESHACER_MIN} minutos.`,
@@ -615,7 +628,7 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
                   ? "No tiene permiso para confirmar"
                   : !marcadas.length
                     ? "Marque las ventas que salen"
-                    : `Confirmar salida de ${actual.chapa}: ${clientesMarcados} cliente(s) · ${marcadas.length} venta(s), ${formatMiles(cajasMarcadas)} caja(s)`}
+                    : `Confirmar ${textoSalida(proximaSalida)} de ${actual.chapa}: ${clientesMarcados} cliente(s) · ${marcadas.length} venta(s), ${formatMiles(cajasMarcadas)} caja(s)`}
               </Button>
             </div>
           </div>
@@ -1085,7 +1098,10 @@ export default function ControlRepartosPage() {
         </button>
         <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h1 className="text-3xl font-bold text-text">{det.vehiculo_chapa}</h1>
+            <h1 className="text-3xl font-bold text-text">
+              {det.vehiculo_chapa}
+              {det.nro_salida != null && <span className="text-brand-700"> · {textoSalida(det.nro_salida)}</span>}
+            </h1>
             <p className="text-lg text-text-muted">
               {det.chofer_nombre ?? "Sin chofer asignado"} · Reparto #{det.id} · {formatFecha(det.fecha)} ·{" "}
               {det.ventas.length} venta(s)
