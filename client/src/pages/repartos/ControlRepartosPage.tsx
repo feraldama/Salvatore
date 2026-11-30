@@ -122,7 +122,8 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
   const [asignadosDe, setAsignadosDe] = useState<Record<number, string[]>>({});
   const [choferDe, setChoferDe] = useState<Record<number, string>>({});
   const [resumen, setResumen] = useState<ResumenCarga | null>(null);
-  const [verProductos, setVerProductos] = useState(false);
+  // The full product list is shown by default (client request); it can be collapsed.
+  const [verProductos, setVerProductos] = useState(true);
   const [saving, setSaving] = useState(false);
 
   const cargar = useCallback(async (silencioso = false) => {
@@ -523,8 +524,9 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
                 <p className="mt-2 text-text-muted">Calculando…</p>
               ) : (
                 <>
+                  <h3 className="mt-3 text-base font-semibold text-text">Cajas retornables</h3>
                   {resumen.cajas.length ? (
-                    <div className="mt-3 grid grid-cols-2 md:grid-cols-4 gap-2">
+                    <div className="mt-2 grid grid-cols-2 md:grid-cols-4 gap-2">
                       {resumen.cajas.map((c) => (
                         <div key={c.tipo_caja} className="rounded-lg bg-surface-sunken p-2">
                           <div className="text-sm text-text-muted">{labelTipoCaja(c.tipo_caja)}</div>
@@ -535,8 +537,13 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
                   ) : (
                     <p className="mt-2 text-text-muted">Sin cajas retornables.</p>
                   )}
+                  {verProductos && resumen.productos.length > 0 && (
+                    <h3 className="mt-4 text-base font-semibold text-text">
+                      Productos ({formatMiles(resumen.productos.length)})
+                    </h3>
+                  )}
                   {verProductos && (
-                    <div className="mt-3 divide-y divide-border border-t border-border">
+                    <div className="mt-1 divide-y divide-border border-t border-border">
                       {resumen.productos.map((p) => (
                         <div key={p.producto_id} className="flex items-center justify-between gap-3 py-2 text-base">
                           <span className="text-text">{p.producto_nombre}</span>
