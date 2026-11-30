@@ -214,6 +214,12 @@ function AsignarVentasModal({
   const [sel, setSel] = useState<Set<number>>(new Set());
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  // By default only the sales already assigned to the reparto's vehicle;
+  // the others stay reachable on demand (they move to this vehicle).
+  const [otros, setOtros] = useState(false);
+  const delVehiculo = (v: VentaDisponible) => v.vehiculo_id === reparto?.vehiculo_id;
+  const visibles = otros ? ventas : ventas.filter(delVehiculo);
+  const ocultas = ventas.length - ventas.filter(delVehiculo).length;
 
   const cargar = useCallback(async () => {
     setLoading(true);
@@ -229,6 +235,7 @@ function AsignarVentasModal({
   useEffect(() => {
     if (open) {
       setSel(new Set());
+      setOtros(false);
       cargar();
     }
     // Solo al abrir; los filtros recargan con el botón Buscar.
@@ -242,9 +249,15 @@ function AsignarVentasModal({
       else next.add(id);
       return next;
     });
-  const todas = ventas.length > 0 && ventas.every((v) => sel.has(v.venta_id));
+  const todas = visibles.length > 0 && visibles.every((v) => sel.has(v.venta_id));
   const toggleTodas = () =>
-    setSel(todas ? new Set() : new Set(ventas.map((v) => v.venta_id)));
+    setSel(todas ? new Set() : new Set(visibles.map((v) => v.venta_id)));
+  // Hiding the other vehicles also unselects their sales, so nothing hidden is assigned.
+  const toggleOtros = (mostrar: boolean) => {
+    setOtros(mostrar);
+    if (!mostrar)
+      setSel((prev) => new Set([...prev].filter((id) => ventas.some((v) => v.venta_id === id && delVehiculo(v)))));
+  };
 
   const cajasSel = ventas
     .filter((v) => sel.has(v.venta_id))
@@ -270,7 +283,7 @@ function AsignarVentasModal({
       onClose={onClose}
       size="4xl"
       title={`Agregar ventas al reparto #${reparto?.id ?? ""}`}
-      description="Ventas de envío pendientes que no están en otro reparto. Al asignarlas pasan al vehículo del reparto."
+      description={`Ventas de envío pendientes del vehículo ${reparto?.vehiculo_chapa ?? ""} que no están en otro reparto. Si agrega ventas de otro vehículo, pasan a este.`}
       footer={
         <>
           <span className="mr-auto text-sm text-text-muted">
@@ -309,10 +322,22 @@ function AsignarVentasModal({
           </Button>
         </div>
       </div>
+      <label className="flex items-center gap-2 mb-3 text-sm cursor-pointer w-fit">
+        <input type="checkbox" checked={otros} onChange={(e) => toggleOtros(e.target.checked)} />
+        Mostrar también ventas de otros vehículos
+        {!otros && ocultas > 0 && <span className="text-text-muted">({formatMiles(ocultas)} ocultas)</span>}
+      </label>
       {loading ? (
         <LoadingState fullPage={false} />
-      ) : !ventas.length ? (
-        <EmptyState title="Sin ventas de envío pendientes" description="Pruebe con otro rango de fechas." />
+      ) : !visibles.length ? (
+        <EmptyState
+          title="Sin ventas de envío pendientes"
+          description={
+            !otros && ocultas > 0
+              ? "Este vehículo no tiene ventas en el rango; hay ventas de otros vehículos (tilde arriba)."
+              : "Pruebe con otro rango de fechas."
+          }
+        />
       ) : (
         <div className="max-h-[55vh] overflow-auto border border-border rounded-md">
           <table className="w-full text-sm">
@@ -330,7 +355,7 @@ function AsignarVentasModal({
               </tr>
             </thead>
             <tbody>
-              {ventas.map((v) => (
+              {visibles.map((v) => (
                 <tr
                   key={v.venta_id}
                   onClick={() => toggle(v.venta_id)}
