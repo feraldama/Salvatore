@@ -24,6 +24,8 @@ router.get("/", leer, reparto.list);
 // El ruteador también las lee: arma sus pestañas por vehículo con ellas.
 router.get("/ventas-disponibles", leer, reparto.ventasDisponibles);
 router.get("/carga", leer, reparto.resumenCarga);
+// What each vehicle collected in the day (efectivo, transferencia...) and the total.
+router.get("/rendicion", leer, reparto.rendicionDia);
 router.get("/:id", leer, reparto.getById);
 
 // Oficina: armado

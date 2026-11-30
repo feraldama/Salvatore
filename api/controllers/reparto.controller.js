@@ -41,6 +41,15 @@ exports.ventasDisponibles = async (req, res) => {
 };
 
 // ?ventas=1,2,3 -> productos y cajas por tipo a cargar.
+exports.rendicionDia = async (req, res) => {
+  try {
+    const data = await Reparto.rendicionDia(req.empresaId, req.query.fecha);
+    res.json({ data });
+  } catch (err) {
+    fail(res, err, "rendicionDia");
+  }
+};
+
 exports.resumenCarga = async (req, res) => {
   try {
     const ids = String(req.query.ventas || "").split(",").filter(Boolean);

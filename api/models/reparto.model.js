@@ -867,6 +867,63 @@ const Reparto = {
 
   // Lo cobrado al confirmar una venta de envío, por forma de pago, y el
   // historial de correcciones.
+  // Day's cash-up: what each vehicle collected (by payment method) over its
+  // trips of that day, and the grand total. Only repartos that left count
+  // (EN_RUTA: what it should bring back; RECIBIDO: its delivered sales).
+  rendicionDia: async (empresaId, fecha) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(fecha || ""))) {
+      throw negocio(400, "Fecha inválida (aaaa-mm-dd)");
+    }
+    const pe = db.promise();
+    const [reps] = await pe.query(
+      `${CAB_SELECT}
+        WHERE r.empresa_id = ? AND r.fecha = ? AND r.estado IN ('EN_RUTA', 'RECIBIDO')
+        ORDER BY fv.chapa, r.salida_en, r.id`,
+      [Number(empresaId), fecha]
+    );
+    const porReparto = new Map(reps.map((r) => [Number(r.id), montosVacios()]));
+    if (reps.length) {
+      const [ventas] = await pe.query(
+        "SELECT venta_id, reparto_id FROM venta_envio WHERE reparto_id = ANY(?::int[])",
+        [[...porReparto.keys()]]
+      );
+      const repartoDe = new Map(ventas.map((v) => [Number(v.venta_id), Number(v.reparto_id)]));
+      if (ventas.length) {
+        const [pagos] = await pe.query(PAGOS_ENVIO_POR_VENTAS_SQL, [[...repartoDe.keys()]]);
+        for (const p of pagos) {
+          const m = porReparto.get(repartoDe.get(Number(p.venta_id)));
+          m[METODO_POR_GRUPO[Number(p.grupo)]] += Number(p.monto);
+        }
+      }
+    }
+    const sumar = (a, b) => {
+      for (const k of METODOS) a[k] += b[k];
+      return a;
+    };
+    const vehiculos = [];
+    for (const r of reps) {
+      let v = vehiculos.find((x) => x.vehiculo_id === r.vehiculo_id);
+      if (!v) {
+        v = { vehiculo_id: r.vehiculo_id, vehiculo_chapa: r.vehiculo_chapa, salidas: [], montos: montosVacios() };
+        vehiculos.push(v);
+      }
+      const montos = porReparto.get(Number(r.id));
+      v.salidas.push({
+        id: r.id,
+        nro_salida: r.nro_salida,
+        estado: r.estado,
+        chofer_nombre: r.chofer_nombre,
+        cantidad_ventas: r.cantidad_ventas,
+        montos,
+        total: totalDe(montos),
+      });
+      sumar(v.montos, montos);
+    }
+    for (const v of vehiculos) v.total = totalDe(v.montos);
+    const montos = vehiculos.reduce((a, v) => sumar(a, v.montos), montosVacios());
+    return { fecha, vehiculos, montos, total: totalDe(montos) };
+  },
+
   getPagosEnvio: async (empresaId, repartoId, ventaId) => {
     const pe = db.promise();
     const [rep] = await pe.query(

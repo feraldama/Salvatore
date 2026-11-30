@@ -30,10 +30,12 @@ import {
   textoSalida,
   getVentasDisponibles,
   getResumenCarga,
+  getRendicionDia,
   salidaDirecta,
   METODOS_PAGO_ENVIO,
   type MetodoPagoEnvio,
   type MontosPagoEnvio,
+  type RendicionDia,
   type Reparto,
   type RepartoDetalle,
   type VentaDisponible,
@@ -720,6 +722,81 @@ const textoCobro = (c?: MontosPagoEnvio) => {
   return partes.length ? partes.join(" · ") : "Sin cobro registrado";
 };
 
+// ── Cobrado en el día, por vehículo ───────────────────────────────────────
+// Efectivo y transferencia (POS y voucher only when there are any) of every
+// vehicle over its trips of the day, and the day's total. A trip still on the
+// road counts what it should bring back.
+function RendicionDelDia({ rend }: { rend: RendicionDia }) {
+  if (!rend.vehiculos.length) return null;
+  const metodos = METODOS_PAGO_ENVIO.filter(
+    (m) => m.key === "efectivo" || m.key === "transferencia" || rend.montos[m.key] > 0,
+  );
+  const enRuta = rend.vehiculos.reduce(
+    (a, v) => a + v.salidas.filter((s) => s.estado === "EN_RUTA").length,
+    0,
+  );
+  const celda = "px-3 py-2 text-right tabular-nums whitespace-nowrap";
+  return (
+    <section className="mt-8">
+      <h2 className="text-xl font-semibold text-text">Cobrado hoy ({formatFecha(rend.fecha)})</h2>
+      <p className="text-sm text-text-muted mb-3">
+        Lo cobrado por cada vehículo en todas sus salidas del día.
+        {enRuta > 0 && ` Incluye ${enRuta} salida(s) todavía en ruta (lo que tienen que traer).`}
+      </p>
+      <div className="overflow-x-auto rounded-xl border border-border bg-surface">
+        <table className="w-full text-base">
+          <thead className="bg-surface-sunken text-text-muted text-sm">
+            <tr>
+              <th className="px-3 py-2 text-left">Vehículo</th>
+              {metodos.map((m) => (
+                <th key={m.key} className="px-3 py-2 text-right">
+                  {m.label}
+                </th>
+              ))}
+              <th className="px-3 py-2 text-right">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rend.vehiculos.map((v) => (
+              <tr key={v.vehiculo_id} className="border-t border-border align-top">
+                <td className="px-3 py-2">
+                  <div className="font-semibold text-text">{v.vehiculo_chapa}</div>
+                  <div className="text-sm text-text-muted">
+                    {v.salidas
+                      .map(
+                        (s) =>
+                          `${s.nro_salida != null ? textoSalida(s.nro_salida) : `#${s.id}`}` +
+                          (s.estado === "EN_RUTA" ? " (en ruta)" : ""),
+                      )
+                      .join(" · ")}
+                  </div>
+                </td>
+                {metodos.map((m) => (
+                  <td key={m.key} className={celda}>
+                    {formatMiles(v.montos[m.key])}
+                  </td>
+                ))}
+                <td className={`${celda} font-semibold`}>{formatMiles(v.total)}</td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr className="border-t-2 border-border bg-surface-sunken font-bold text-text">
+              <td className="px-3 py-3">Total del día</td>
+              {metodos.map((m) => (
+                <td key={m.key} className={`${celda} py-3`}>
+                  {formatMiles(rend.montos[m.key])}
+                </td>
+              ))}
+              <td className={`${celda} py-3 text-lg`}>Gs. {formatMiles(rend.total)}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </section>
+  );
+}
+
 // ── Agregar ventas a un reparto en ruta ────────────────────────────────────
 // Pending sales of the reparto's vehicle (a customer or ticket added at the
 // last minute). They go out in this trip and their crates add to the expected.
@@ -1191,12 +1268,19 @@ export default function ControlRepartosPage() {
   const [error, setError] = useState<string | null>(null);
   const [det, setDet] = useState<RepartoDetalle | null>(null);
   const [cargandoDet, setCargandoDet] = useState(false);
+  const [rendicion, setRendicion] = useState<RendicionDia | null>(null);
 
   const cargar = useCallback(async (silencioso = false) => {
     if (!silencioso) setLoading(true);
     setError(null);
     try {
       setRepartos(await getRepartos({ estado: modo === "salida" ? "ARMADO" : "EN_RUTA" }));
+      // The day's cash-up is extra: if it fails, the list still works.
+      if (modo === "recepcion") {
+        getRendicionDia(hoyISO())
+          .then(setRendicion)
+          .catch(() => setRendicion(null));
+      }
     } catch (e) {
       setError(msg(e, "Error al obtener repartos"));
     } finally {
@@ -1399,17 +1483,22 @@ export default function ControlRepartosPage() {
         <LoadingState fullPage={false} />
       ) : error ? (
         <ErrorState message={error} onRetry={() => cargar()} />
-      ) : !repartos.length ? (
-        <EmptyState
-          title="No hay vehículos en ruta"
-          description="La lista se actualiza sola cada 30 segundos."
-        />
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {repartos.map((r) => (
-            <TarjetaReparto key={r.id} r={r} onClick={() => abrir(r)} />
-          ))}
-        </div>
+        <>
+          {!repartos.length ? (
+            <EmptyState
+              title="No hay vehículos en ruta"
+              description="La lista se actualiza sola cada 30 segundos."
+            />
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {repartos.map((r) => (
+                <TarjetaReparto key={r.id} r={r} onClick={() => abrir(r)} />
+              ))}
+            </div>
+          )}
+          {rendicion && <RendicionDelDia rend={rendicion} />}
+        </>
       )}
     </div>
   );

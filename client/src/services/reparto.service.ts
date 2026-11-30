@@ -315,3 +315,39 @@ export const corregirPagosEnvio = async (
     throw fail(error, "Error al corregir la forma de pago");
   }
 };
+
+// ── Day's cash-up: what each vehicle collected, by payment method ───────────
+
+export interface RendicionSalida {
+  id: number;
+  nro_salida: number | null;
+  estado: "EN_RUTA" | "RECIBIDO";
+  chofer_nombre: string | null;
+  cantidad_ventas: number;
+  montos: MontosPagoEnvio;
+  total: number;
+}
+
+export interface RendicionVehiculo {
+  vehiculo_id: number;
+  vehiculo_chapa: string;
+  salidas: RendicionSalida[];
+  montos: MontosPagoEnvio;
+  total: number;
+}
+
+export interface RendicionDia {
+  fecha: string;
+  vehiculos: RendicionVehiculo[];
+  montos: MontosPagoEnvio;
+  total: number;
+}
+
+export const getRendicionDia = async (fecha: string): Promise<RendicionDia> => {
+  try {
+    const res = await api.get("/repartos/rendicion", { params: { fecha } });
+    return res.data.data;
+  } catch (error) {
+    throw fail(error, "Error al obtener la rendición del día");
+  }
+};

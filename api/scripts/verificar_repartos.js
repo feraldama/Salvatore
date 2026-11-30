@@ -645,6 +645,45 @@ const db = require("../config/db");
       const otra = g.ventas.find((x) => x.venta_id === ven2);
       assert.deepStrictEqual(otra.cobro, { efectivo: 0, pos: 0, voucher: 0, transferencia: 0 });
     });
+    await t("rendición del día: cobro por vehículo y total final (solo repartos que salieron)", async () => {
+      await expectErr(R.rendicionDia(EMP, "30/11/2026"), 400, /Fecha/);
+      const fecha = (await q("SELECT fecha::text AS f FROM reparto WHERE id=?", [rid]))[0].f;
+      // An ARMADO reparto of the same day with a sale paid in cash: not counted.
+      const armado = await R.create(EMP, { vehiculo_id: v2 }, "admin");
+      await q("UPDATE reparto SET fecha=? WHERE id=?", [fecha, armado]);
+      const venArm = await mkVenta([[pB, 1, "C"]]);
+      await R.asignarVentas(EMP, armado, [venArm]);
+      await mkPago(venArm, 7, `Venta N°: ${venArm} (ENVÍO)`, 999);
+
+      const r = await R.rendicionDia(EMP, fecha);
+      assert.strictEqual(r.fecha, fecha);
+      const salidas = r.vehiculos.flatMap((v) => v.salidas);
+      assert(!salidas.some((s) => s.id === armado), "cuenta un reparto ARMADO");
+      assert(salidas.every((s) => s.estado === "EN_RUTA" || s.estado === "RECIBIDO"));
+      const veh = r.vehiculos.find((v) => v.salidas.some((s) => s.id === rid));
+      assert(veh, "falta el vehículo del reparto recibido");
+      const vehDeRid = (await q("SELECT vehiculo_id AS v FROM reparto WHERE id=?", [rid]))[0].v;
+      assert.strictEqual(veh.vehiculo_id, vehDeRid);
+      const s = veh.salidas.find((x) => x.id === rid);
+      assert.deepStrictEqual(s.montos, { efectivo: 100000, pos: 0, voucher: 0, transferencia: 150000 });
+      assert.strictEqual(s.total, 250000);
+      const suma = (lista) =>
+        lista.reduce(
+          (a, x) => ({
+            efectivo: a.efectivo + x.montos.efectivo,
+            pos: a.pos + x.montos.pos,
+            voucher: a.voucher + x.montos.voucher,
+            transferencia: a.transferencia + x.montos.transferencia,
+          }),
+          { efectivo: 0, pos: 0, voucher: 0, transferencia: 0 }
+        );
+      for (const v of r.vehiculos) {
+        assert.deepStrictEqual(v.montos, suma(v.salidas), v.vehiculo_chapa);
+        assert.deepStrictEqual(v.salidas.map((x) => x.nro_salida), v.salidas.map((_, i) => i + 1));
+      }
+      assert.deepStrictEqual(r.montos, suma(r.vehiculos));
+      assert.strictEqual(r.total, Object.values(r.montos).reduce((a, n) => a + n, 0));
+    });
     await t("cobro de envío: validaciones", async () => {
       await expectErr(R.corregirPagosEnvio(EMP, rid, ven1, "caj", { efectivo: 0, pos: 0, voucher: 0, transferencia: 200000 }), 400, /250\.000/);
       await expectErr(R.corregirPagosEnvio(EMP, rid, ven1, "caj", { efectivo: -1, transferencia: 250001 }), 400, /inválido/);
@@ -764,6 +803,9 @@ const db = require("../config/db");
         assert.strictEqual((await pasaPermiso("post", "/salida-directa", user("consulta"))).status, 403);
         assert.strictEqual((await pasaPermiso("get", "/ventas-disponibles", user("nada"))).status, 403);
         assert.strictEqual((await pasaPermiso("get", "/carga", user("nada"))).status, 403);
+        assert.strictEqual((await pasaPermiso("get", "/rendicion", user("consulta"))).pasa, true);
+        assert.strictEqual((await pasaPermiso("get", "/rendicion", user("ruteador"))).pasa, true);
+        assert.strictEqual((await pasaPermiso("get", "/rendicion", user("nada"))).status, 403);
         assert.strictEqual((await pasaPermiso("get", "/", user("nada"))).status, 403);
         assert.strictEqual((await pasaPermiso("get", "/", undefined)).status, 401);
       });
