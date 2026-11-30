@@ -94,7 +94,11 @@ const nombreChofer = (c: Chofer) => `${c.nombre} ${c.apellido ?? ""}`.trim();
 const DIAS_ATRASO = 2;
 
 type ResumenCarga = Awaited<ReturnType<typeof getResumenCarga>>;
-type Grupo = { clave: string; cliente: string; ventas: VentaDisponible[] };
+type Grupo = { clave: string; cliente: string; fecha: string; ventas: VentaDisponible[] };
+
+// Distinct customers among the sales (a sale without customer counts as one).
+const contarClientes = (ventas: VentaDisponible[]) =>
+  new Set(ventas.map((v) => (v.cliente_id != null ? `c${v.cliente_id}` : `v${v.venta_id}`))).size;
 
 const casillaCls = (estado: "si" | "no" | "algunas") =>
   `h-8 w-8 shrink-0 rounded-lg border-2 flex items-center justify-center text-xl font-bold ${
@@ -188,17 +192,22 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
   }, [ventasTab, busqueda]);
   const todas = visibles.length > 0 && visibles.every((v) => sel.has(v.venta_id));
 
-  // Agrupadas por cliente (alfabético): se cargan juntas.
+  // Grouped by customer and sale date (customer A-Z, newest date first): one
+  // tap marks that customer's sales of that day only, never older pending ones.
   const grupos = useMemo(() => {
     const m = new Map<string, Grupo>();
     for (const v of visibles) {
-      const clave = v.cliente_id != null ? `c${v.cliente_id}` : `v${v.venta_id}`;
-      const g = m.get(clave) ?? { clave, cliente: v.cliente ?? "Sin cliente", ventas: [] };
+      const fecha = String(v.venta_fecha).slice(0, 10);
+      const clave = `${v.cliente_id != null ? `c${v.cliente_id}` : `v${v.venta_id}`}|${fecha}`;
+      const g = m.get(clave) ?? { clave, cliente: v.cliente ?? "Sin cliente", fecha, ventas: [] };
       g.ventas.push(v);
       m.set(clave, g);
     }
-    return [...m.values()].sort((a, b) => a.cliente.localeCompare(b.cliente));
+    return [...m.values()].sort(
+      (a, b) => a.cliente.localeCompare(b.cliente) || b.fecha.localeCompare(a.fecha),
+    );
   }, [visibles]);
+  const clientesMarcados = contarClientes(marcadas);
 
   // Resumen de carga de lo marcado (productos y cajas por tipo), en vivo.
   const claveMarcadas = marcadas
@@ -289,7 +298,8 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
     const ok = await Swal.fire({
       title: `¿Confirmar la salida de ${actual.chapa}?`,
       html:
-        `Salen <b>${marcadas.length}</b> venta(s) y <b>${formatMiles(cajasMarcadas)}</b> caja(s) retornable(s).<br>` +
+        `Salen <b>${clientesMarcados}</b> cliente(s): <b>${marcadas.length}</b> venta(s) y ` +
+        `<b>${formatMiles(cajasMarcadas)}</b> caja(s) retornable(s).<br>` +
         `Chofer: <b>${chofer ? nombreChofer(chofer) : "sin asignar"}</b>` +
         (enRutaDelVehiculo.length
           ? `<br><br><span style="color:#b45309">Ojo: ${actual.chapa} todavía tiene en ruta el reparto ${textoEnRuta}, sin recibir.</span>`
@@ -570,8 +580,8 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
                       <span className="flex-1 min-w-0">
                         <span className="block text-lg font-semibold text-text truncate">{g.cliente}</span>
                         <span className="block text-sm text-text-muted">
-                          {g.ventas.length} ventas · {formatMiles(g.ventas.reduce((a, v) => a + v.cajas, 0))} caja(s)
-                          · toque para marcarlas todas
+                          {g.ventas.length} ventas del {formatFecha(g.fecha)} ·{" "}
+                          {formatMiles(g.ventas.reduce((a, v) => a + v.cajas, 0))} caja(s) · toque para marcarlas todas
                         </span>
                       </span>
                     </button>
@@ -597,7 +607,7 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
                   ? "No tiene permiso para confirmar"
                   : !marcadas.length
                     ? "Marque las ventas que salen"
-                    : `Confirmar salida de ${actual.chapa}: ${marcadas.length} venta(s), ${formatMiles(cajasMarcadas)} caja(s)`}
+                    : `Confirmar salida de ${actual.chapa}: ${clientesMarcados} cliente(s) · ${marcadas.length} venta(s), ${formatMiles(cajasMarcadas)} caja(s)`}
               </Button>
             </div>
           </div>
