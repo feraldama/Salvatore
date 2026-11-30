@@ -316,6 +316,29 @@ const db = require("../config/db");
       assert.strictEqual((await R.getById(EMP, ridDirecta)).estado, "EN_RUTA");
     });
 
+    const chofer2 = (await q("SELECT TRIM(usuarioid) AS id FROM usuario WHERE TRIM(usuarioid) <> ? ORDER BY usuarioid LIMIT 1", [chofer]))[0].id;
+    await t("cambiar chofer: validaciones y solo ARMADO o EN_RUTA", async () => {
+      await expectErr(R.cambiarChofer(EMP, ridDirecta, ""), 400, /chofer/i);
+      await expectErr(R.cambiarChofer(EMP, ridDirecta, "noexiste__"), 400, /Chofer inexistente/);
+      await expectErr(R.cambiarChofer(2, ridDirecta, chofer2), 404);
+      const anulado = await R.create(EMP, { vehiculo_id: v1 }, "ofi");
+      await R.anular(EMP, anulado);
+      await expectErr(R.cambiarChofer(EMP, anulado, chofer2), 409, /ANULADO/);
+      // ARMADO: only the reparto (its sales get the chofer at salida).
+      const armado = await R.create(EMP, { vehiculo_id: v1 }, "ofi");
+      await R.cambiarChofer(EMP, armado, chofer2);
+      assert.strictEqual((await R.getById(EMP, armado)).chofer_id, chofer2);
+      await R.anular(EMP, armado);
+    });
+    await t("cambiar chofer: en ruta cambia el reparto y sus ventas", async () => {
+      await R.cambiarChofer(EMP, ridDirecta, chofer2);
+      assert.strictEqual((await R.getById(EMP, ridDirecta)).chofer_id, chofer2);
+      const env = await q("SELECT TRIM(chofer_id) AS chofer FROM venta_envio WHERE reparto_id=?", [ridDirecta]);
+      assert(env.length === 2 && env.every((x) => x.chofer === chofer2), JSON.stringify(env));
+      // Back to the original chofer for the tests below.
+      await R.cambiarChofer(EMP, ridDirecta, chofer);
+    });
+
     await t("resumen de carga de las ventas marcadas: productos y cajas por tipo", async () => {
       const vx = await mkVenta([[pA, 2, "C"], [pA, 4, "U"], [pB, 1, "C"], [pC, 3, "C"]]);
       const vy = await mkVenta([[pA, 1, "C"]]);
@@ -657,6 +680,7 @@ const db = require("../config/db");
         assert.strictEqual((await pasaPermiso("post", "/:id/salida", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/:id/recepcion", u)).pasa, true);
         assert.strictEqual((await pasaPermiso("post", "/:id/deshacer-salida", u)).pasa, true);
+        assert.strictEqual((await pasaPermiso("post", "/:id/chofer", u)).pasa, true);
         for (const [m, p] of [["post", "/"], ["put", "/:id"], ["post", "/:id/anular"], ["post", "/:id/ventas"], ["delete", "/:id/ventas/:ventaId"]]) {
           const r = await pasaPermiso(m, p, u);
           assert.strictEqual(r.pasa, false, `${m} ${p}`);
@@ -672,6 +696,7 @@ const db = require("../config/db");
         assert.strictEqual((await pasaPermiso("post", "/:id/recepcion", u)).status, 403);
         assert.strictEqual((await pasaPermiso("post", "/salida-directa", u)).status, 403);
         assert.strictEqual((await pasaPermiso("post", "/:id/deshacer-salida", u)).status, 403);
+        assert.strictEqual((await pasaPermiso("post", "/:id/chofer", u)).status, 403);
       });
       await t("solo lectura y sin permisos", async () => {
         assert.strictEqual((await pasaPermiso("get", "/", user("consulta"))).pasa, true);

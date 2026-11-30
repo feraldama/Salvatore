@@ -24,6 +24,7 @@ import {
   confirmarSalida,
   confirmarRecepcion,
   deshacerSalida,
+  cambiarChofer,
   getVentasDisponibles,
   getResumenCarga,
   salidaDirecta,
@@ -1035,6 +1036,41 @@ export default function ControlRepartosPage() {
     }
   };
 
+  // Chofer de último momento (o salió sin chofer): se cambia mientras no se reciba.
+  const cambiarChoferDe = async (d: RepartoDetalle) => {
+    let activos: Chofer[];
+    try {
+      activos = (await getChoferes()).filter((c) => c.estado !== "I");
+    } catch (e) {
+      Swal.fire("Error", msg(e, "No se pudieron cargar los choferes"), "error");
+      return;
+    }
+    if (!activos.length) {
+      Swal.fire("Sin choferes", "No hay choferes activos en Flota.", "info");
+      return;
+    }
+    const r = await Swal.fire({
+      title: `Chofer de ${d.vehiculo_chapa}`,
+      text: `Reparto #${d.id}. Ahora: ${d.chofer_nombre ?? "sin chofer asignado"}.`,
+      input: "select",
+      inputOptions: Object.fromEntries(activos.map((c) => [c.usuario_id.trim(), nombreChofer(c)])),
+      inputValue: d.chofer_id?.trim() ?? "",
+      inputPlaceholder: "Elija el chofer",
+      showCancelButton: true,
+      confirmButtonText: "Guardar",
+      cancelButtonText: "Cancelar",
+      inputValidator: (val) => (val ? undefined : "Elija el chofer"),
+    });
+    if (!r.isConfirmed) return;
+    try {
+      await cambiarChofer(d.id, String(r.value));
+      setDet(await getReparto(d.id));
+      Swal.fire({ icon: "success", title: "Chofer actualizado", timer: 1500, showConfirmButton: false });
+    } catch (e) {
+      Swal.fire("No se pudo cambiar", msg(e, "Error al cambiar el chofer"), "error");
+    }
+  };
+
   if (!puedeLeer) return <PermissionDenied />;
 
   if (det) {
@@ -1055,11 +1091,18 @@ export default function ControlRepartosPage() {
               {det.ventas.length} venta(s)
             </p>
           </div>
-          {puedeEditar && det.estado === "EN_RUTA" && puedeDeshacer(det.salida_en) && (
-            <Button variant="danger" onClick={() => deshacer(det)}>
-              Deshacer salida
-            </Button>
-          )}
+          <div className="flex flex-wrap gap-2">
+            {puedeEditar && (det.estado === "ARMADO" || det.estado === "EN_RUTA") && (
+              <Button variant="outline" onClick={() => cambiarChoferDe(det)}>
+                Cambiar chofer
+              </Button>
+            )}
+            {puedeEditar && det.estado === "EN_RUTA" && puedeDeshacer(det.salida_en) && (
+              <Button variant="danger" onClick={() => deshacer(det)}>
+                Deshacer salida
+              </Button>
+            )}
+          </div>
         </div>
         {!puedeEditar ? (
           <p className="text-text-muted">No tiene permiso para confirmar.</p>

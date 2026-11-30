@@ -121,6 +121,16 @@ exports.salidaDirecta = async (req, res) => {
   }
 };
 
+exports.cambiarChofer = async (req, res) => {
+  try {
+    await Reparto.cambiarChofer(req.empresaId, req.params.id, req.body?.chofer_id);
+    console.log(`reparto #${req.params.id}: chofer cambiado a ${req.body?.chofer_id} por ${usuarioDe(req) ?? "?"}`);
+    res.json({ message: "Chofer actualizado" });
+  } catch (err) {
+    fail(res, err, "cambiarChofer");
+  }
+};
+
 exports.deshacerSalida = async (req, res) => {
   try {
     const n = await Reparto.deshacerSalida(req.empresaId, req.params.id);

@@ -38,6 +38,7 @@ router.delete("/:id/ventas/:ventaId", oficina("editar"), reparto.quitarVenta);
 router.post("/salida-directa", ruteador, reparto.salidaDirecta);
 router.post("/:id/salida", ruteador, reparto.confirmarSalida);
 router.post("/:id/deshacer-salida", ruteador, reparto.deshacerSalida);
+router.post("/:id/chofer", ruteador, reparto.cambiarChofer);
 router.post("/:id/recepcion", ruteador, reparto.confirmarRecepcion);
 
 // Cajero: forma de pago de una venta de envío del reparto
