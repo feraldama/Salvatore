@@ -313,6 +313,27 @@ const Compra = {
     });
   },
 
+  // Changes only the proveedor of a compra, also when it is already finished
+  // (a mistaken proveedor). Products, total and payments (CompraEntrega) do
+  // not change; the balance moves with the compra to the new proveedor.
+  cambiarProveedor: async (id, proveedorId, empresaId) => {
+    // Plain object: sendError shows its message to the user.
+    const negocio = (status, message) => ({ status, message });
+    const pid = Number(proveedorId);
+    if (!proveedorId || !Number.isInteger(pid) || pid <= 0) {
+      throw negocio(400, "Seleccione el proveedor");
+    }
+    const pe = db.promise();
+    const [prov] = await pe.query("SELECT ProveedorId FROM proveedor WHERE ProveedorId = ?", [pid]);
+    if (!prov.length) throw negocio(400, "Proveedor inexistente");
+    const [res] = await pe.query(
+      "UPDATE compra SET ProveedorId = ? WHERE CompraId = ? AND EmpresaId = ?",
+      [pid, Number(id), Number(empresaId)]
+    );
+    if (!res.affectedRows) throw negocio(404, "Compra no encontrada");
+    return Compra.getById(Number(id), empresaId);
+  },
+
   delete: (id, empresaId) => {
     return new Promise((resolve, reject) => {
       db.query(

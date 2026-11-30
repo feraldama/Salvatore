@@ -8,6 +8,7 @@ import {
   getProductosByCompraId,
   type CompraProducto,
   deleteCompra,
+  cambiarProveedorCompra,
 } from "../../services/compras.service";
 import {
   getProveedorById,
@@ -16,10 +17,13 @@ import {
 import { getProductoById } from "../../services/productos.service";
 import { getAlmacenById, getAlmacenes } from "../../services/almacenes.service";
 import ComprasList from "../../components/compras/ComprasList";
+import Combobox from "../traslados/Combobox";
 import Pagination from "../../components/common/Pagination";
 import {
+  Button,
   LoadingState,
   ErrorState,
+  Modal,
   PermissionDenied,
 } from "../../components/common/ui";
 import { formatCurrency, formatFecha } from "../../utils/utils";
@@ -56,6 +60,11 @@ export default function ComprasPage() {
   const puedeCrear = usePermiso("COMPRAS", "crear");
   const puedeLeer = usePermiso("COMPRAS", "leer");
   const puedeEliminar = usePermiso("COMPRAS", "eliminar");
+  const puedeEditar = usePermiso("COMPRAS", "editar");
+  // Compra whose proveedor is being changed, and the one chosen.
+  const [cambiando, setCambiando] = useState<Compra | null>(null);
+  const [nuevoProveedor, setNuevoProveedor] = useState<number | null>(null);
+  const [guardandoProveedor, setGuardandoProveedor] = useState(false);
 
   const loadProveedoresData = async (comprasData: Compra[]) => {
     try {
@@ -373,6 +382,37 @@ export default function ComprasPage() {
     });
   };
 
+  const abrirCambioProveedor = (compra: Compra) => {
+    setCambiando(compra);
+    setNuevoProveedor(compra.ProveedorId);
+  };
+
+  const guardarProveedor = async () => {
+    if (!cambiando || !nuevoProveedor) return;
+    if (nuevoProveedor === cambiando.ProveedorId) {
+      setCambiando(null);
+      return;
+    }
+    setGuardandoProveedor(true);
+    try {
+      const c = await cambiarProveedorCompra(cambiando.CompraId, nuevoProveedor);
+      setCambiando(null);
+      Swal.fire({
+        icon: "success",
+        title: "Proveedor actualizado",
+        text: `La compra #${c.CompraId} quedó a nombre de ${c.ProveedorNombre ?? "el proveedor elegido"}.`,
+        timer: 2500,
+        showConfirmButton: false,
+      });
+      fetchCompras();
+    } catch (error: unknown) {
+      const err = error as { message?: string };
+      Swal.fire("No se pudo cambiar", err?.message || "Error al cambiar el proveedor", "error");
+    } finally {
+      setGuardandoProveedor(false);
+    }
+  };
+
   const handlePageChange = (page: number) => {
     setCurrentPage(page);
   };
@@ -408,6 +448,7 @@ export default function ComprasPage() {
         onViewDetails={handleViewDetails}
         onCreate={puedeCrear ? handleCreateCompra : undefined}
         onDelete={puedeEliminar ? handleDelete : undefined}
+        onCambiarProveedor={puedeEditar ? abrirCambioProveedor : undefined}
         onSearch={handleSearch}
         searchTerm={searchTerm}
         onKeyPress={handleKeyPress}
@@ -427,6 +468,35 @@ export default function ComprasPage() {
         showFilters={showFilters}
         onToggleFilters={() => setShowFilters((v) => !v)}
       />
+      <Modal
+        open={cambiando != null}
+        onClose={() => setCambiando(null)}
+        size="md"
+        title={`Cambiar proveedor de la compra #${cambiando?.CompraId ?? ""}`}
+        description={
+          cambiando
+            ? `Ahora: ${cambiando.ProveedorNombre ?? `Proveedor #${cambiando.ProveedorId}`}. Solo cambia el proveedor: los productos, el total y lo pagado quedan igual.`
+            : undefined
+        }
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setCambiando(null)}>
+              Cancelar
+            </Button>
+            <Button onClick={guardarProveedor} loading={guardandoProveedor} disabled={!nuevoProveedor}>
+              Guardar
+            </Button>
+          </>
+        }
+      >
+        <label className="block mb-1 text-sm font-medium text-text">Proveedor</label>
+        <Combobox
+          value={nuevoProveedor}
+          opciones={proveedores.map((p) => ({ id: p.ProveedorId, label: p.ProveedorNombre }))}
+          placeholder="Escribí para buscar…"
+          onSelect={setNuevoProveedor}
+        />
+      </Modal>
       <Pagination
         currentPage={currentPage}
         totalPages={comprasData.pagination.totalPages}

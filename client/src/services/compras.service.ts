@@ -186,6 +186,17 @@ export const updateCompra = async (
 };
 
 // Eliminar compra
+// Only the proveedor, also for a finished compra (products and payments stay).
+export const cambiarProveedorCompra = async (id: number, proveedorId: number): Promise<Compra> => {
+  try {
+    const response = await api.patch(`/compras/${id}/proveedor`, { ProveedorId: proveedorId });
+    return response.data.data;
+  } catch (error) {
+    const axiosError = error as AxiosError<{ message?: string }>;
+    throw axiosError.response?.data || { message: "Error al cambiar el proveedor" };
+  }
+};
+
 export const deleteCompra = async (
   id: number
 ): Promise<{ success: boolean; message: string }> => {

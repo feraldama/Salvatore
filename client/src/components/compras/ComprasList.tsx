@@ -10,7 +10,7 @@ import { formatCurrency, formatMiles, formatFechaHora } from "../../utils/utils"
 import { getAlmacenById } from "../../services/almacenes.service";
 import SearchButton from "../common/Input/SearchButton";
 import { Button } from "../common/ui";
-import { PlusIcon, FunnelIcon, XMarkIcon } from "@heroicons/react/24/outline";
+import { PlusIcon, FunnelIcon, XMarkIcon, BuildingStorefrontIcon } from "@heroicons/react/24/outline";
 
 const TODOS_ID = 0;
 
@@ -28,6 +28,8 @@ interface ComprasListProps {
   onViewDetails?: (compra: Compra) => void;
   onCreate?: () => void;
   onDelete?: (compra: Compra) => void;
+  /** Change the proveedor (also for finished compras). */
+  onCambiarProveedor?: (compra: Compra) => void;
   onSearch: (value: string) => void;
   searchTerm: string;
   onKeyPress?: React.KeyboardEventHandler<HTMLInputElement>;
@@ -61,6 +63,7 @@ const ComprasList = ({
   onViewDetails,
   onCreate,
   onDelete,
+  onCambiarProveedor,
   onSearch,
   searchTerm,
   onKeyPress,
@@ -429,6 +432,20 @@ const ComprasList = ({
         data={comprasWithAlmacen}
         onEdit={onViewDetails}
         onDelete={onDelete}
+        extraActions={
+          onCambiarProveedor
+            ? (compra) => (
+                <button
+                  onClick={() => onCambiarProveedor(compra)}
+                  aria-label="Cambiar proveedor"
+                  title="Cambiar proveedor"
+                  className="inline-flex items-center justify-center h-9 w-9 rounded-md text-brand-700 hover:bg-brand-50 transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40"
+                >
+                  <BuildingStorefrontIcon className="h-5 w-5" />
+                </button>
+              )
+            : undefined
+        }
         emptyMessage="No hay compras registradas"
         getStatusColor={getStatusColor}
         getStatusText={getStatusText}
