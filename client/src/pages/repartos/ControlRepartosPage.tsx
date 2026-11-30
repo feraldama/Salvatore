@@ -15,6 +15,7 @@ import {
   LoadingState,
   ErrorState,
   EmptyState,
+  Modal,
   PermissionDenied,
 } from "../../components/common/ui";
 import { usePermiso } from "../../hooks/usePermiso";
@@ -25,6 +26,7 @@ import {
   confirmarRecepcion,
   deshacerSalida,
   cambiarChofer,
+  agregarVentasEnRuta,
   textoSalida,
   getVentasDisponibles,
   getResumenCarga,
@@ -102,6 +104,20 @@ const DIAS_ATRASO = 2;
 
 type ResumenCarga = Awaited<ReturnType<typeof getResumenCarga>>;
 type Grupo = { clave: string; cliente: string; fecha: string; ventas: VentaDisponible[] };
+
+// Grouped by customer and sale date (customer A-Z, newest date first): one
+// tap marks that customer's sales of that day only, never older pending ones.
+function agruparVentas(ventas: VentaDisponible[]): Grupo[] {
+  const m = new Map<string, Grupo>();
+  for (const v of ventas) {
+    const fecha = String(v.venta_fecha).slice(0, 10);
+    const clave = `${v.cliente_id != null ? `c${v.cliente_id}` : `v${v.venta_id}`}|${fecha}`;
+    const g = m.get(clave) ?? { clave, cliente: v.cliente ?? "Sin cliente", fecha, ventas: [] };
+    g.ventas.push(v);
+    m.set(clave, g);
+  }
+  return [...m.values()].sort((a, b) => a.cliente.localeCompare(b.cliente) || b.fecha.localeCompare(a.fecha));
+}
 
 // Distinct customers among the sales (a sale without customer counts as one).
 const contarClientes = (ventas: VentaDisponible[]) =>
@@ -204,21 +220,7 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
   }, [ventasTab, busqueda]);
   const todas = visibles.length > 0 && visibles.every((v) => sel.has(v.venta_id));
 
-  // Grouped by customer and sale date (customer A-Z, newest date first): one
-  // tap marks that customer's sales of that day only, never older pending ones.
-  const grupos = useMemo(() => {
-    const m = new Map<string, Grupo>();
-    for (const v of visibles) {
-      const fecha = String(v.venta_fecha).slice(0, 10);
-      const clave = `${v.cliente_id != null ? `c${v.cliente_id}` : `v${v.venta_id}`}|${fecha}`;
-      const g = m.get(clave) ?? { clave, cliente: v.cliente ?? "Sin cliente", fecha, ventas: [] };
-      g.ventas.push(v);
-      m.set(clave, g);
-    }
-    return [...m.values()].sort(
-      (a, b) => a.cliente.localeCompare(b.cliente) || b.fecha.localeCompare(a.fecha),
-    );
-  }, [visibles]);
+  const grupos = useMemo(() => agruparVentas(visibles), [visibles]);
   const clientesMarcados = contarClientes(marcadas);
 
   // Resumen de carga de lo marcado (productos y cajas por tipo), en vivo.
@@ -718,6 +720,189 @@ const textoCobro = (c?: MontosPagoEnvio) => {
   return partes.length ? partes.join(" · ") : "Sin cobro registrado";
 };
 
+// ── Agregar ventas a un reparto en ruta ────────────────────────────────────
+// Pending sales of the reparto's vehicle (a customer or ticket added at the
+// last minute). They go out in this trip and their crates add to the expected.
+function AgregarEnRutaModal({
+  det,
+  onClose,
+  onAgregadas,
+}: {
+  det: RepartoDetalle;
+  onClose: () => void;
+  onAgregadas: () => void;
+}) {
+  const limiteAtraso = sumarDias(hoyISO(), -DIAS_ATRASO);
+  const [ventas, setVentas] = useState<VentaDisponible[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busqueda, setBusqueda] = useState("");
+  const [sel, setSel] = useState<Set<number>>(new Set());
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let vigente = true;
+    getVentasDisponibles({})
+      .then((d) => vigente && setVentas(d.filter((v) => v.vehiculo_id === det.vehiculo_id)))
+      .catch((e) => {
+        if (!vigente) return;
+        Swal.fire("Error", msg(e, "No se pudieron cargar las ventas"), "error");
+        onClose();
+      })
+      .finally(() => vigente && setLoading(false));
+    return () => {
+      vigente = false;
+    };
+  }, [det.vehiculo_id, onClose]);
+
+  const q = busqueda.trim().toLowerCase();
+  const visibles = q
+    ? ventas.filter((v) => String(v.venta_id).includes(q) || (v.cliente ?? "").toLowerCase().includes(q))
+    : ventas;
+  const grupos = agruparVentas(visibles);
+  const marcadas = ventas.filter((v) => sel.has(v.venta_id));
+  const cajas = marcadas.reduce((a, v) => a + v.cajas, 0);
+  const marcar = (ids: number[], valor: boolean) =>
+    setSel((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (valor) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+
+  const agregar = async () => {
+    if (!marcadas.length) return;
+    setSaving(true);
+    try {
+      await agregarVentasEnRuta(det.id, marcadas.map((v) => v.venta_id));
+      Swal.fire({
+        icon: "success",
+        title: `${marcadas.length} venta(s) agregada(s)`,
+        timer: 1500,
+        showConfirmButton: false,
+      });
+      onAgregadas();
+    } catch (e) {
+      Swal.fire("No se pudieron agregar", msg(e, "Error al agregar las ventas"), "error");
+      setSaving(false);
+    }
+  };
+
+  const fila = (v: VentaDisponible, conCliente: boolean) => {
+    const marcada = sel.has(v.venta_id);
+    const atrasada = String(v.venta_fecha).slice(0, 10) < limiteAtraso;
+    return (
+      <button
+        key={v.venta_id}
+        type="button"
+        onClick={() => marcar([v.venta_id], !marcada)}
+        aria-pressed={marcada}
+        className={`w-full text-left rounded-xl border-2 bg-surface p-3 flex items-center gap-4 cursor-pointer ${
+          marcada ? "border-brand-600 bg-brand-50" : atrasada ? "border-warning-500" : "border-border"
+        }`}
+      >
+        <span className={casillaCls(marcada ? "si" : "no")} aria-hidden>
+          {marcada ? "✓" : ""}
+        </span>
+        <span className="flex-1 min-w-0">
+          {conCliente && (
+            <span className="block text-lg font-semibold text-text truncate">{v.cliente ?? "Sin cliente"}</span>
+          )}
+          <span className={`block text-base ${conCliente ? "text-text-muted" : "text-text"}`}>
+            Venta #{v.venta_id} · {formatFecha(v.venta_fecha)} · Gs. {formatMiles(v.venta_total)}
+            {atrasada && (
+              <span className="ml-2 rounded-md bg-warning-50 px-2 py-0.5 text-sm font-semibold text-warning-700">
+                Atrasada
+              </span>
+            )}
+          </span>
+        </span>
+        <span className="text-right shrink-0">
+          <span className="block text-2xl font-bold text-text">{formatMiles(v.cajas)}</span>
+          <span className="block text-sm text-text-muted">caja(s)</span>
+        </span>
+      </button>
+    );
+  };
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      size="2xl"
+      title={`Agregar ventas a ${det.vehiculo_chapa}${det.nro_salida != null ? ` · ${textoSalida(det.nro_salida)}` : ""}`}
+      description={`Reparto #${det.id}, ya en ruta. Las ventas pendientes de ${det.vehiculo_chapa} que marque salen en este viaje y sus cajas se suman a las que tiene que recibir.`}
+      footer={
+        <>
+          <span className="mr-auto text-base text-text-muted">
+            {contarClientes(marcadas)} cliente(s) · {marcadas.length} venta(s) · {formatMiles(cajas)} caja(s)
+          </span>
+          <Button variant="secondary" onClick={onClose}>
+            Cancelar
+          </Button>
+          <Button onClick={agregar} loading={saving} disabled={!marcadas.length}>
+            Agregar al reparto
+          </Button>
+        </>
+      }
+    >
+      {loading ? (
+        <LoadingState fullPage={false} />
+      ) : !ventas.length ? (
+        <EmptyState
+          title={`${det.vehiculo_chapa} no tiene ventas pendientes`}
+          description="Cargue la venta de envío con este vehículo y vuelva a intentarlo."
+        />
+      ) : (
+        <div className="space-y-3">
+          <div className="relative">
+            <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-text-muted" />
+            <input
+              value={busqueda}
+              onChange={(e) => setBusqueda(e.target.value)}
+              placeholder="Buscar cliente o N° de venta"
+              className="h-12 w-full text-base bg-surface border border-border rounded-xl pl-10 pr-3 text-text focus:outline-none focus:ring-2 focus:ring-brand-600/30"
+            />
+          </div>
+          {!grupos.length ? (
+            <p className="text-text-muted">Sin resultados.</p>
+          ) : (
+            <div className="max-h-[55vh] overflow-auto space-y-3 pr-1">
+              {grupos.map((g) => {
+                if (g.ventas.length === 1) return fila(g.ventas[0], true);
+                const n = g.ventas.filter((v) => sel.has(v.venta_id)).length;
+                const estado = n === 0 ? "no" : n === g.ventas.length ? "si" : "algunas";
+                return (
+                  <div key={g.clave} className="rounded-xl border border-border bg-surface-sunken p-2 space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => marcar(g.ventas.map((v) => v.venta_id), estado !== "si")}
+                      aria-pressed={estado === "si"}
+                      className="w-full text-left flex items-center gap-4 px-1 py-1 cursor-pointer"
+                    >
+                      <span className={casillaCls(estado)} aria-hidden>
+                        {estado === "si" ? "✓" : estado === "algunas" ? "–" : ""}
+                      </span>
+                      <span className="flex-1 min-w-0">
+                        <span className="block text-lg font-semibold text-text truncate">{g.cliente}</span>
+                        <span className="block text-sm text-text-muted">
+                          {g.ventas.length} ventas del {formatFecha(g.fecha)} · toque para marcarlas todas
+                        </span>
+                      </span>
+                    </button>
+                    {g.ventas.map((v) => fila(v, false))}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
 function DetalleRecepcion({
   det,
   onHecho,
@@ -733,6 +918,16 @@ function DetalleRecepcion({
   const [recibidas, setRecibidas] = useState<Record<string, number | "">>(() =>
     Object.fromEntries(det.cajas.map((c) => [c.tipo_caja, ""])),
   );
+  // A sale added en ruta can bring a new crate type: it starts empty too,
+  // keeping what was already counted.
+  useEffect(() => {
+    setRecibidas((prev) => {
+      const faltan = det.cajas.filter((c) => !(c.tipo_caja in prev));
+      return faltan.length
+        ? { ...prev, ...Object.fromEntries(faltan.map((c) => [c.tipo_caja, ""])) }
+        : prev;
+    });
+  }, [det.cajas]);
   const [observacion, setObservacion] = useState("");
   // Ventas que volvieron sin entregar: quedan pendientes para otro reparto.
   const [noEntregadas, setNoEntregadas] = useState<Set<number>>(() => new Set());
@@ -1049,6 +1244,9 @@ export default function ControlRepartosPage() {
     }
   };
 
+  const [agregandoA, setAgregandoA] = useState<RepartoDetalle | null>(null);
+  const cerrarAgregar = useCallback(() => setAgregandoA(null), []);
+
   // Chofer de último momento (o salió sin chofer): se cambia mientras no se reciba.
   const cambiarChoferDe = async (d: RepartoDetalle) => {
     let activos: Chofer[];
@@ -1108,6 +1306,11 @@ export default function ControlRepartosPage() {
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            {puedeEditar && det.estado === "EN_RUTA" && (
+              <Button variant="outline" onClick={() => setAgregandoA(det)}>
+                Agregar ventas
+              </Button>
+            )}
             {puedeEditar && (det.estado === "ARMADO" || det.estado === "EN_RUTA") && (
               <Button variant="outline" onClick={() => cambiarChoferDe(det)}>
                 Cambiar chofer
@@ -1132,6 +1335,16 @@ export default function ControlRepartosPage() {
           />
         ) : (
           <p className="text-text-muted">Este reparto ya está {det.estado.toLowerCase()}.</p>
+        )}
+        {agregandoA && (
+          <AgregarEnRutaModal
+            det={agregandoA}
+            onClose={cerrarAgregar}
+            onAgregadas={() => {
+              setAgregandoA(null);
+              getReparto(det.id).then(setDet).catch(() => undefined);
+            }}
+          />
         )}
       </div>
     );

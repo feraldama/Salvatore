@@ -121,6 +121,16 @@ exports.salidaDirecta = async (req, res) => {
   }
 };
 
+exports.agregarVentasEnRuta = async (req, res) => {
+  try {
+    const n = await Reparto.agregarVentasEnRuta(req.empresaId, req.params.id, req.body?.venta_ids);
+    console.log(`reparto #${req.params.id}: ${n} venta(s) agregada(s) en ruta por ${usuarioDe(req) ?? "?"}`);
+    res.json({ message: "Ventas agregadas", ventas: n });
+  } catch (err) {
+    fail(res, err, "agregarVentasEnRuta");
+  }
+};
+
 exports.cambiarChofer = async (req, res) => {
   try {
     await Reparto.cambiarChofer(req.empresaId, req.params.id, req.body?.chofer_id);
