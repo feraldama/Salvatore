@@ -738,7 +738,9 @@ function RendicionDelDia({ rend }: { rend: RendicionDia }) {
   const celda = "px-3 py-2 text-right tabular-nums whitespace-nowrap";
   return (
     <section className="mt-8">
-      <h2 className="text-xl font-semibold text-text">Cobrado hoy ({formatFecha(rend.fecha)})</h2>
+      <h2 className="text-xl font-semibold text-text">
+        {String(rend.fecha).slice(0, 10) === hoyISO() ? "Cobrado hoy" : "Cobrado el día"} ({formatFecha(rend.fecha)})
+      </h2>
       <p className="text-sm text-text-muted mb-3">
         Lo cobrado por cada vehículo en todas sus salidas del día.
         {enRuta > 0 && ` Incluye ${enRuta} salida(s) todavía en ruta (lo que tienen que traer).`}
@@ -1269,6 +1271,8 @@ export default function ControlRepartosPage() {
   const [det, setDet] = useState<RepartoDetalle | null>(null);
   const [cargandoDet, setCargandoDet] = useState(false);
   const [rendicion, setRendicion] = useState<RendicionDia | null>(null);
+  // Date filter (client request): by default only today's trips; "" shows every date.
+  const [fecha, setFecha] = useState(hoyISO());
 
   const cargar = useCallback(async (silencioso = false) => {
     if (!silencioso) setLoading(true);
@@ -1277,7 +1281,7 @@ export default function ControlRepartosPage() {
       setRepartos(await getRepartos({ estado: modo === "salida" ? "ARMADO" : "EN_RUTA" }));
       // The day's cash-up is extra: if it fails, the list still works.
       if (modo === "recepcion") {
-        getRendicionDia(hoyISO())
+        getRendicionDia(fecha || hoyISO())
           .then(setRendicion)
           .catch(() => setRendicion(null));
       }
@@ -1286,7 +1290,12 @@ export default function ControlRepartosPage() {
     } finally {
       setLoading(false);
     }
-  }, [modo]);
+  }, [modo, fecha]);
+
+  const delDia = (r: Reparto) => !fecha || String(r.fecha).slice(0, 10) === fecha;
+  const visibles = repartos.filter(delDia);
+  // Trips of other dates that are still pending stay reachable through a warning.
+  const ocultos = repartos.length - visibles.length;
 
   useEffect(() => {
     if (!puedeLeer || det) return;
@@ -1464,14 +1473,42 @@ export default function ControlRepartosPage() {
           </button>
         ))}
       </div>
+      <div className="flex flex-wrap items-center gap-2 mb-5">
+        <label htmlFor="filtro-fecha" className="text-base font-medium text-text">
+          Fecha
+        </label>
+        <input
+          id="filtro-fecha"
+          type="date"
+          value={fecha}
+          onChange={(e) => setFecha(e.target.value)}
+          className="h-12 rounded-xl border border-border bg-surface px-3 text-lg text-text"
+        />
+        <Button variant={fecha === hoyISO() ? "primary" : "outline"} onClick={() => setFecha(hoyISO())}>
+          Hoy
+        </Button>
+        <Button variant={!fecha ? "primary" : "outline"} onClick={() => setFecha("")}>
+          Todas
+        </Button>
+      </div>
+      {!loading && !error && ocultos > 0 && (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-600 bg-warning-50 px-4 py-3 text-warning-700">
+          <span>
+            Hay <b>{ocultos}</b> reparto(s) {modo === "salida" ? "armado(s)" : "en ruta sin recibir"} de otras fechas.
+          </span>
+          <Button variant="outline" onClick={() => setFecha("")}>
+            Ver todos
+          </Button>
+        </div>
+      )}
       {modo === "salida" ? (
         <>
           {/* Repartos que la oficina armó a mano: siguen saliendo como antes. */}
-          {!loading && !cargandoDet && !error && repartos.length > 0 && (
+          {!loading && !cargandoDet && !error && visibles.length > 0 && (
             <section className="mb-6">
               <h2 className="text-lg font-semibold text-text mb-3">Armados en oficina</h2>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {repartos.map((r) => (
+                {visibles.map((r) => (
                   <TarjetaReparto key={r.id} r={r} onClick={() => abrir(r)} />
                 ))}
               </div>
@@ -1485,14 +1522,14 @@ export default function ControlRepartosPage() {
         <ErrorState message={error} onRetry={() => cargar()} />
       ) : (
         <>
-          {!repartos.length ? (
+          {!visibles.length ? (
             <EmptyState
-              title="No hay vehículos en ruta"
+              title={fecha ? `No hay vehículos en ruta del ${formatFecha(fecha)}` : "No hay vehículos en ruta"}
               description="La lista se actualiza sola cada 30 segundos."
             />
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {repartos.map((r) => (
+              {visibles.map((r) => (
                 <TarjetaReparto key={r.id} r={r} onClick={() => abrir(r)} />
               ))}
             </div>
