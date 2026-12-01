@@ -7,7 +7,9 @@ import {
   PencilSquareIcon,
   EyeIcon,
   BanknotesIcon,
+  ArrowUturnLeftIcon,
 } from "@heroicons/react/24/outline";
+import { DevolucionModal } from "./DevolucionModal";
 import {
   Button,
   Modal,
@@ -587,6 +589,10 @@ function RepartoDetalleModal({
   const [cobroVentaId, setCobroVentaId] = useState<number | null>(null);
   const puedeCorregirCobro = usePermiso("CORREGIRCOBROENVIO", "editar");
   const cerrarCobro = useCallback(() => setCobroVentaId(null), []);
+  // Partial return at delivery: the router (CONTROLREPARTOS) or a cashier.
+  const puedeControlar = usePermiso("CONTROLREPARTOS", "editar");
+  const [devolucionVentaId, setDevolucionVentaId] = useState<number | null>(null);
+  const cerrarDevolucion = useCallback(() => setDevolucionVentaId(null), []);
 
   const cargar = useCallback(async () => {
     if (!repartoId) return;
@@ -607,7 +613,9 @@ function RepartoDetalleModal({
 
   const editable = puedeEditar && det?.estado === "ARMADO";
   const corregible = puedeCorregirCobro && !!det && det.estado !== "ANULADO";
-  const conAcciones = editable || corregible;
+  const devolvible =
+    (puedeControlar || puedeCorregirCobro) && !!det && (det.estado === "EN_RUTA" || det.estado === "RECIBIDO");
+  const conAcciones = editable || corregible || devolvible;
   const conCajas = det?.cajas.some((c) => c.cajas_recibidas != null);
   const totalSalida = det?.cajas.reduce((a, c) => a + c.cajas_salida, 0) ?? 0;
 
@@ -791,9 +799,24 @@ function RepartoDetalleModal({
                             </span>
                           )}
                         </td>
-                        <td className="p-2 text-right">Gs. {formatMiles(v.venta_total)}</td>
+                        <td className="p-2 text-right">
+                          Gs. {formatMiles(v.venta_total)}
+                          {(v.devoluciones ?? 0) > 0 && (
+                            <div className="text-xs text-warning-700">Devolvió Gs. {formatMiles(v.devuelto ?? 0)}</div>
+                          )}
+                        </td>
                         {conAcciones && (
                           <td className="p-2 whitespace-nowrap text-right">
+                            {devolvible && !v.no_entregada && (
+                              <button
+                                onClick={() => setDevolucionVentaId(v.venta_id)}
+                                title="Devolución de productos"
+                                aria-label={`Devolución de productos de la venta ${v.venta_id}`}
+                                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-brand-700 hover:bg-brand-50 cursor-pointer"
+                              >
+                                <ArrowUturnLeftIcon className="h-4 w-4" />
+                              </button>
+                            )}
                             {corregible && !v.no_entregada && (
                               <button
                                 onClick={() => setCobroVentaId(v.venta_id)}
@@ -859,6 +882,18 @@ function RepartoDetalleModal({
           ventaId={cobroVentaId}
           onClose={cerrarCobro}
           onGuardado={cerrarCobro}
+        />
+      )}
+      {det && devolucionVentaId != null && (
+        <DevolucionModal
+          repartoId={det.id}
+          ventaId={devolucionVentaId}
+          onClose={cerrarDevolucion}
+          onGuardado={async () => {
+            setDevolucionVentaId(null);
+            await cargar();
+            onCambio();
+          }}
         />
       )}
       <AsignarVentasModal

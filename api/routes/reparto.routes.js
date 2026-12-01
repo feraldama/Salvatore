@@ -48,4 +48,11 @@ router.post("/:id/recepcion", ruteador, reparto.confirmarRecepcion);
 router.get("/:id/ventas/:ventaId/pagos", cobro("leer"), reparto.getPagosEnvio);
 router.put("/:id/ventas/:ventaId/pagos", cobro("editar"), reparto.corregirPagosEnvio);
 
+// Devolución parcial al entregar (migración 040): la registra el ruteador en
+// la recepción o el cajero desde el detalle del reparto ya recibido.
+const devolucion = (accion) =>
+  verificarPermiso(["CONTROLREPARTOS", "CORREGIRCOBROENVIO"], accion);
+router.get("/:id/ventas/:ventaId/devolucion", devolucion("leer"), reparto.getDevolucion);
+router.post("/:id/ventas/:ventaId/devolucion", devolucion("editar"), reparto.registrarDevolucion);
+
 module.exports = router;

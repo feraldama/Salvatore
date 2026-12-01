@@ -209,3 +209,31 @@ exports.corregirPagosEnvio = async (req, res) => {
     fail(res, err, "corregirPagosEnvio");
   }
 };
+
+// Devolución parcial de una venta del reparto (migración 040).
+exports.getDevolucion = async (req, res) => {
+  try {
+    const data = await Reparto.getDevolucion(req.empresaId, req.params.id, req.params.ventaId);
+    res.json({ data });
+  } catch (err) {
+    fail(res, err, "getDevolucion");
+  }
+};
+
+exports.registrarDevolucion = async (req, res) => {
+  try {
+    const data = await Reparto.registrarDevolucion(
+      req.empresaId,
+      req.params.id,
+      req.params.ventaId,
+      usuarioDe(req),
+      req.body || {}
+    );
+    console.log(
+      `reparto #${req.params.id}: devolución #${data.devolucion_id} de la venta #${data.venta_id} (Gs. ${data.monto}, ${data.metodo}) por ${usuarioDe(req) ?? "?"}`
+    );
+    res.status(201).json({ message: "Devolución registrada", data });
+  } catch (err) {
+    fail(res, err, "registrarDevolucion");
+  }
+};

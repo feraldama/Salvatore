@@ -67,6 +67,9 @@ export interface RepartoVenta {
   no_entregada: boolean;
   /** Lo cobrado por forma de pago (movimientos de caja de la venta). */
   cobro?: MontosPagoEnvio;
+  /** Partial returns registered for this sale in this reparto, and their amount. */
+  devoluciones?: number;
+  devuelto?: number;
 }
 
 export interface RepartoProducto {
@@ -313,6 +316,71 @@ export const corregirPagosEnvio = async (
     await api.put(`/repartos/${id}/ventas/${ventaId}/pagos`, { ...montos, observacion });
   } catch (error) {
     throw fail(error, "Error al corregir la forma de pago");
+  }
+};
+
+// ── Partial return at delivery (migration 040) ─────────────────────────────
+
+export type MetodoDevolucion = MetodoPagoEnvio | "cuenta_corriente";
+
+export interface LineaDevolucion {
+  linea: number;
+  producto_id: number;
+  producto_codigo: number | null;
+  producto_nombre: string | null;
+  unidad: "C" | "U";
+  cantidad: number;
+  precio_total: number;
+  devuelta: number;
+}
+
+export interface DevolucionRegistrada {
+  id: number;
+  reparto_id: number | null;
+  usuario_id: string | null;
+  creado_en: string;
+  metodo: MetodoDevolucion;
+  monto: number;
+  observacion: string;
+  productos: {
+    linea: number;
+    producto_id: number;
+    producto_nombre: string | null;
+    unidad: "C" | "U";
+    cantidad: number;
+    monto: number;
+  }[];
+}
+
+export interface DevolucionVenta {
+  venta_id: number;
+  reparto_estado: string;
+  venta_total: number;
+  es_credito: boolean;
+  pagos: Record<MetodoDevolucion, number>;
+  lineas: LineaDevolucion[];
+  devoluciones: DevolucionRegistrada[];
+}
+
+export const getDevolucion = async (id: number, ventaId: number): Promise<DevolucionVenta> => {
+  try {
+    const res = await api.get(`/repartos/${id}/ventas/${ventaId}/devolucion`);
+    return res.data.data;
+  } catch (error) {
+    throw fail(error, "Error al obtener la venta para la devolución");
+  }
+};
+
+export const registrarDevolucion = async (
+  id: number,
+  ventaId: number,
+  data: { productos: { linea: number; cantidad: number }[]; metodo: MetodoDevolucion; observacion: string },
+): Promise<{ devolucion_id: number; monto: number }> => {
+  try {
+    const res = await api.post(`/repartos/${id}/ventas/${ventaId}/devolucion`, data);
+    return res.data.data;
+  } catch (error) {
+    throw fail(error, "Error al registrar la devolución");
   }
 };
 
