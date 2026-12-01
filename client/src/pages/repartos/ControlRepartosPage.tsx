@@ -9,6 +9,7 @@ import {
   MinusIcon,
   PlusIcon,
   TruckIcon,
+  ArrowUturnLeftIcon,
 } from "@heroicons/react/24/outline";
 import {
   Button,
@@ -53,6 +54,7 @@ import { labelTipoCaja } from "../../utils/tiposCaja";
 import { hoyISO, sumarDias } from "./fechas";
 import { imprimirHojaDeCarga } from "./hojaDeCarga";
 import { CorregirCobroModal } from "./RepartosPage";
+import { DevolucionModal } from "./DevolucionModal";
 
 // Pantalla del RUTEADOR (pensada para tablet): controla la SALIDA y la
 // RECEPCIÓN de los vehículos, contando las cajas retornables por tipo. La
@@ -993,6 +995,8 @@ function DetalleRecepcion({
 }) {
   const puedeCorregirCobro = usePermiso("CORREGIRCOBROENVIO", "editar");
   const [cobroVentaId, setCobroVentaId] = useState<number | null>(null);
+  const [devolucionVentaId, setDevolucionVentaId] = useState<number | null>(null);
+  const cerrarDevolucion = useCallback(() => setDevolucionVentaId(null), []);
   // Arranca vacío: el ruteador tiene que contar, no aceptar lo esperado.
   const [recibidas, setRecibidas] = useState<Record<string, number | "">>(() =>
     Object.fromEntries(det.cajas.map((c) => [c.tipo_caja, ""])),
@@ -1173,7 +1177,21 @@ function DetalleRecepcion({
                   <div className={`text-base ${noEntregada ? "text-text-muted line-through" : "text-text"}`}>
                     {textoCobro(v.cobro)}
                   </div>
+                  {(v.devoluciones ?? 0) > 0 && (
+                    <div className="text-base font-medium text-warning-700">
+                      Devolvió productos: Gs. {formatMiles(v.devuelto ?? 0)}
+                    </div>
+                  )}
                 </div>
+                {!noEntregada && (
+                  <button
+                    type="button"
+                    onClick={() => setDevolucionVentaId(v.venta_id)}
+                    className="h-14 px-4 rounded-xl border border-border bg-surface text-base font-semibold text-text inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <ArrowUturnLeftIcon className="h-6 w-6" /> Devolución
+                  </button>
+                )}
                 {puedeCorregirCobro && !noEntregada && (
                   <button
                     type="button"
@@ -1187,7 +1205,10 @@ function DetalleRecepcion({
                   type="button"
                   onClick={() => toggleEntrega(v.venta_id)}
                   aria-pressed={noEntregada}
-                  className={`h-14 px-5 rounded-xl text-lg font-semibold border-2 cursor-pointer ${
+                  // A sale with a return was delivered: it can't go back as not delivered.
+                  disabled={(v.devoluciones ?? 0) > 0}
+                  title={(v.devoluciones ?? 0) > 0 ? "Tiene una devolución registrada: se entregó" : undefined}
+                  className={`h-14 px-5 rounded-xl text-lg font-semibold border-2 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
                     noEntregada
                       ? "bg-danger-50 text-danger-700 border-danger-600"
                       : "bg-success-50 text-success-700 border-success-600"
@@ -1244,6 +1265,17 @@ function DetalleRecepcion({
       >
         {faltanCargar ? "Cargue todas las cajas recibidas" : obsFaltante ? "Escriba la observación" : "Confirmar recepción"}
       </Button>
+      {devolucionVentaId != null && (
+        <DevolucionModal
+          repartoId={det.id}
+          ventaId={devolucionVentaId}
+          onClose={cerrarDevolucion}
+          onGuardado={() => {
+            setDevolucionVentaId(null);
+            onRecargar();
+          }}
+        />
+      )}
       {cobroVentaId != null && (
         <CorregirCobroModal
           repartoId={det.id}

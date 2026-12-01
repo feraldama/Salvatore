@@ -1,4 +1,5 @@
 const db = require("../config/db");
+const { sumarUnidades } = require("../utils/stockOps");
 
 // Repartos (migración 036): agrupan ventas de envío que salen juntas en un
 // vehículo. La oficina los arma (ARMADO); el ruteador confirma la salida
@@ -210,6 +211,180 @@ async function enTransaccion(fn) {
   }
 }
 
+// ── Devolución parcial al entregar (migración 040) ─────────────────────────
+// El cliente devuelve parte de una venta de envío al recibirla. El stock
+// vuelve al depósito de la venta y el monto (prorrateado del total de cada
+// línea) se descuenta de una forma de pago y del total de la venta. Las
+// líneas de ventaproducto no se tocan: lo devuelto queda en venta_devolucion.
+const METODOS_DEVOLUCION = [...METODOS, "cuenta_corriente"];
+const NOMBRE_METODO = {
+  efectivo: "efectivo",
+  pos: "POS",
+  voucher: "voucher",
+  transferencia: "transferencia",
+  cuenta_corriente: "cuenta corriente",
+};
+
+// Fila informativa de la parte a crédito de un envío (Venta.registrarPagosEnCaja, grupo 11).
+const CUENTA_CORRIENTE_SQL = `
+  SELECT RegistroDiarioCajaId AS rdc_id, RegistroDiarioCajaMonto AS monto
+    FROM registrodiariocaja
+   WHERE TipoGastoId = 2
+     AND TipoGastoGrupoId = 11
+     AND RegistroDiarioCajaDetalle LIKE 'Venta Cuenta Corriente%'
+     AND CAST(substring(RegistroDiarioCajaDetalle from 'N°:\\s*([0-9]+)') AS INTEGER) = ?
+   ORDER BY RegistroDiarioCajaId`;
+
+// Líneas de la venta con lo ya devuelto de cada una.
+async function lineasDeVenta(q, ventaId) {
+  const [rows] = await q.query(
+    `SELECT vp.VentaProductoId AS linea, vp.ProductoId AS producto_id,
+            p.ProductoCodigo AS producto_codigo, p.ProductoNombre AS producto_nombre,
+            vp.VentaProductoUnitario AS unidad, vp.VentaProductoCantidad AS cantidad,
+            vp.VentaProductoPrecioTotal AS precio_total,
+            COALESCE(dv.devuelta, 0)::int AS devuelta
+       FROM ventaproducto vp
+       LEFT JOIN producto p ON p.ProductoId = vp.ProductoId
+       LEFT JOIN (SELECT dp.venta_producto_id, SUM(dp.cantidad) AS devuelta
+                    FROM venta_devolucion_producto dp
+                    JOIN venta_devolucion d ON d.id = dp.devolucion_id
+                   WHERE d.venta_id = ?
+                   GROUP BY dp.venta_producto_id) dv ON dv.venta_producto_id = vp.VentaProductoId
+      WHERE vp.VentaId = ?
+      ORDER BY vp.VentaProductoId`,
+    [ventaId, ventaId]
+  );
+  return rows.map((r) => ({
+    ...r,
+    linea: Number(r.linea),
+    unidad: r.unidad === "U" ? "U" : "C",
+    cantidad: Number(r.cantidad),
+    precio_total: Number(r.precio_total),
+    devuelta: Number(r.devuelta),
+  }));
+}
+
+// Monto de devolver `k` más de una línea: prorrateo acumulado, así devolver
+// la línea completa (en una o varias veces) suma exactamente su total.
+const montoDevolucion = (l, k) =>
+  Math.round((l.precio_total * (l.devuelta + k)) / l.cantidad) -
+  Math.round((l.precio_total * l.devuelta) / l.cantidad);
+
+// Baja `monto` de las filas de caja dadas (de la última a la primera); una
+// fila que queda en cero se borra.
+async function descontarDeFilas(conn, filas, monto) {
+  let resta = monto;
+  for (const f of [...filas].reverse()) {
+    if (resta <= 0) break;
+    const actual = Number(f.monto);
+    const baja = Math.min(actual, resta);
+    if (baja === actual) {
+      await conn.query(`DELETE FROM registrodiariocaja WHERE RegistroDiarioCajaId = ?`, [f.rdc_id]);
+    } else {
+      await conn.query(
+        `UPDATE registrodiariocaja SET RegistroDiarioCajaMonto = ? WHERE RegistroDiarioCajaId = ?`,
+        [actual - baja, f.rdc_id]
+      );
+    }
+    resta -= baja;
+  }
+}
+
+// Repone el stock de una línea devuelta en el depósito, igual que el borrado
+// de una venta (venta.controller): C suma cajas, U suma unidades sueltas.
+async function reponerStock(conn, productoId, unidad, cantidad, almacenId) {
+  if (unidad === "C") {
+    await conn.query(
+      `UPDATE producto SET ProductoStock = ProductoStock + ? WHERE ProductoId = ?`,
+      [cantidad, productoId]
+    );
+    const [upd] = await conn.query(
+      `UPDATE productoalmacen SET ProductoAlmacenStock = ProductoAlmacenStock + ?
+        WHERE ProductoId = ? AND AlmacenId = ?`,
+      [cantidad, productoId, almacenId]
+    );
+    if (!upd.affectedRows) {
+      await conn.query(
+        `INSERT INTO productoalmacen (ProductoId, AlmacenId, ProductoAlmacenStock, ProductoAlmacenStockUnitario)
+         VALUES (?, ?, ?, 0)`,
+        [productoId, almacenId, cantidad]
+      );
+    }
+    return;
+  }
+  const [prod] = await conn.query(
+    `SELECT ProductoCantidadCaja, ProductoStock, ProductoStockUnitario
+       FROM producto WHERE ProductoId = ? FOR UPDATE`,
+    [productoId]
+  );
+  if (!prod.length) throw negocio(409, `Producto ${productoId} no encontrado`);
+  const porCaja = Number(prod[0].ProductoCantidadCaja);
+  const np = sumarUnidades(prod[0].ProductoStock, prod[0].ProductoStockUnitario, cantidad, porCaja);
+  await conn.query(
+    `UPDATE producto SET ProductoStock = ?, ProductoStockUnitario = ? WHERE ProductoId = ?`,
+    [np.stock, np.stockUnitario, productoId]
+  );
+  const [pa] = await conn.query(
+    `SELECT ProductoAlmacenStock, ProductoAlmacenStockUnitario
+       FROM productoalmacen WHERE ProductoId = ? AND AlmacenId = ? FOR UPDATE`,
+    [productoId, almacenId]
+  );
+  const na = sumarUnidades(
+    pa.length ? pa[0].ProductoAlmacenStock : 0,
+    pa.length ? pa[0].ProductoAlmacenStockUnitario : 0,
+    cantidad,
+    porCaja
+  );
+  if (pa.length) {
+    await conn.query(
+      `UPDATE productoalmacen SET ProductoAlmacenStock = ?, ProductoAlmacenStockUnitario = ?
+        WHERE ProductoId = ? AND AlmacenId = ?`,
+      [na.stock, na.stockUnitario, productoId, almacenId]
+    );
+  } else {
+    await conn.query(
+      `INSERT INTO productoalmacen (ProductoId, AlmacenId, ProductoAlmacenStock, ProductoAlmacenStockUnitario)
+       VALUES (?, ?, ?, ?)`,
+      [productoId, almacenId, na.stock, na.stockUnitario]
+    );
+  }
+}
+
+async function devolucionesDeVenta(q, ventaId) {
+  const [cab] = await q.query(
+    `SELECT id, reparto_id, TRIM(usuario_id) AS usuario_id, creado_en, metodo, monto, observacion
+       FROM venta_devolucion WHERE venta_id = ? ORDER BY id`,
+    [ventaId]
+  );
+  if (!cab.length) return [];
+  const [det] = await q.query(
+    `SELECT dp.devolucion_id, dp.venta_producto_id AS linea, dp.producto_id,
+            p.ProductoNombre AS producto_nombre, dp.unidad, dp.cantidad, dp.monto
+       FROM venta_devolucion_producto dp
+       LEFT JOIN producto p ON p.ProductoId = dp.producto_id
+      WHERE dp.devolucion_id = ANY(?::int[])
+      ORDER BY dp.id`,
+    [cab.map((c) => c.id)]
+  );
+  return cab.map((c) => ({
+    ...c,
+    monto: Number(c.monto),
+    productos: det
+      .filter((d) => d.devolucion_id === c.id)
+      .map((d) => ({ ...d, cantidad: Number(d.cantidad), monto: Number(d.monto) })),
+  }));
+}
+
+// Ventas del reparto con alguna devolución registrada en él.
+async function ventasConDevolucion(conn, repartoId, ventaIds = null) {
+  const [rows] = await conn.query(
+    `SELECT DISTINCT venta_id FROM venta_devolucion
+      WHERE reparto_id = ?${ventaIds ? " AND venta_id = ANY(?::int[])" : ""}`,
+    ventaIds ? [repartoId, ventaIds] : [repartoId]
+  );
+  return rows.map((r) => Number(r.venta_id));
+}
+
 // ── Pasos compartidos (dentro de una transacción) ─────────────────────────
 // Los usan tanto el armado en oficina (crear -> asignar -> salida, en tres
 // llamadas) como la salida directa de la tablet (los tres juntos).
@@ -392,6 +567,18 @@ const Reparto = {
         porVenta.get(k).push(p);
       }
       for (const v of ventas) v.cobro = sumarPorMetodo(porVenta.get(Number(v.venta_id)) || []);
+      // Lo devuelto de cada venta en este reparto (migración 040).
+      const [dev] = await pe.query(
+        `SELECT venta_id, SUM(monto)::bigint AS monto, COUNT(*)::int AS n
+           FROM venta_devolucion WHERE reparto_id = ? GROUP BY venta_id`,
+        [reparto.id]
+      );
+      const devPorVenta = new Map(dev.map((d) => [Number(d.venta_id), d]));
+      for (const v of ventas) {
+        const d = devPorVenta.get(Number(v.venta_id));
+        v.devoluciones = d ? d.n : 0;
+        v.devuelto = d ? Number(d.monto) : 0;
+      }
     }
 
     const [productos] = await pe.query(
@@ -713,6 +900,9 @@ const Reparto = {
           `La salida se puede deshacer solo en los primeros ${VENTANA_DESHACER_MIN} minutos. Márquelas como no entregadas en la recepción.`
         );
       }
+      if ((await ventasConDevolucion(conn, r.id)).length) {
+        throw negocio(409, "El reparto tiene devoluciones registradas; no se puede deshacer la salida");
+      }
       const [res] = await conn.query(
         `UPDATE venta_envio SET estado = 'PENDIENTE', reparto_id = NULL, chofer_id = NULL
           WHERE reparto_id = ? AND estado = 'EN_RUTA'`,
@@ -794,6 +984,11 @@ const Reparto = {
         const presentes = new Set(enReparto.map((x) => Number(x.venta_id)));
         const ajena = noEntregadas.find((v) => !presentes.has(v));
         if (ajena) throw negocio(400, `La venta #${ajena} no está en este reparto`);
+        // Una venta con devolución ya se entregó (y su stock y cobro cambiaron).
+        const [conDev] = await ventasConDevolucion(conn, r.id, noEntregadas);
+        if (conDev) {
+          throw negocio(409, `La venta #${conDev} tiene una devolución registrada: no puede quedar como no entregada`);
+        }
       }
 
       const obs = observacion ? String(observacion).trim() : "";
@@ -1036,6 +1231,166 @@ const Reparto = {
         [id, Number(repartoId), usr, JSON.stringify(antes), JSON.stringify(nuevos), obs]
       );
       return { venta_id: id, ...nuevos, total };
+    }),
+
+  // Líneas de la venta (con lo ya devuelto), forma de pago y devoluciones
+  // anteriores, para armar la devolución.
+  getDevolucion: async (empresaId, repartoId, ventaId) => {
+    const pe = db.promise();
+    const [rep] = await pe.query(
+      `SELECT estado FROM reparto WHERE id = ? AND empresa_id = ?`,
+      [Number(repartoId), Number(empresaId)]
+    );
+    if (!rep.length) throw negocio(404, "Reparto no encontrado");
+    if (rep[0].estado === "ANULADO") throw negocio(409, "El reparto está ANULADO");
+    const id = await validarVentaDelReparto(pe, repartoId, ventaId);
+    const [ven] = await pe.query(
+      `SELECT Total AS venta_total, VentaEntrega AS entrega, VentaTipo AS venta_tipo
+         FROM venta WHERE VentaId = ?`,
+      [id]
+    );
+    const [pagos] = await pe.query(PAGOS_ENVIO_SQL, [id]);
+    const esCredito = ven[0]?.venta_tipo === "CR";
+    return {
+      venta_id: id,
+      reparto_estado: rep[0].estado,
+      venta_total: Number(ven[0]?.venta_total ?? 0),
+      es_credito: esCredito,
+      pagos: {
+        ...sumarPorMetodo(pagos),
+        cuenta_corriente: esCredito
+          ? Math.max(0, Number(ven[0].venta_total) - Number(ven[0].entrega))
+          : 0,
+      },
+      lineas: await lineasDeVenta(pe, id),
+      devoluciones: await devolucionesDeVenta(pe, id),
+    };
+  },
+
+  // Registra lo que el cliente devolvió de una venta del reparto (EN_RUTA o
+  // RECIBIDO): repone stock en venta.AlmacenId, descuenta el monto de la forma
+  // de pago elegida y del total de la venta, y deja el registro.
+  registrarDevolucion: async (empresaId, repartoId, ventaId, usuarioId, data = {}) =>
+    enTransaccion(async (conn) => {
+      const pedidos = Array.isArray(data.productos) ? data.productos : null;
+      if (!pedidos || !pedidos.length) throw negocio(400, "Indique al menos un producto devuelto");
+      const porLinea = new Map();
+      for (const p of pedidos) {
+        const linea = Number(p?.linea);
+        const cantidad = Number(p?.cantidad);
+        if (!Number.isInteger(linea) || linea <= 0) throw negocio(400, "Línea de la venta inválida");
+        if (!Number.isInteger(cantidad) || cantidad <= 0) throw negocio(400, "Cantidad devuelta inválida");
+        if (porLinea.has(linea)) throw negocio(400, "Producto repetido en la devolución");
+        porLinea.set(linea, cantidad);
+      }
+      const metodo = String(data.metodo ?? "");
+      if (!METODOS_DEVOLUCION.includes(metodo)) throw negocio(400, "Forma de pago a descontar inválida");
+      const obs = typeof data.observacion === "string" ? data.observacion.trim() : "";
+      if (!obs) throw negocio(400, "Escriba el motivo de la devolución");
+      if (obs.length > 250) throw negocio(400, "El motivo no puede superar 250 caracteres");
+
+      const r = await lockReparto(conn, empresaId, repartoId, ["EN_RUTA", "RECIBIDO"]);
+      const id = await validarVentaDelReparto(conn, r.id, ventaId, { lock: true });
+      const [ven] = await conn.query(
+        `SELECT Total AS venta_total, VentaEntrega AS entrega, VentaTipo AS venta_tipo, AlmacenId AS almacen_id
+           FROM venta WHERE VentaId = ? FOR UPDATE`,
+        [id]
+      );
+      if (!ven.length) throw negocio(404, `Venta #${id} no encontrada`);
+      const v = ven[0];
+      const esCredito = v.venta_tipo === "CR";
+      if (v.almacen_id == null) throw negocio(409, `La venta #${id} no tiene depósito de origen`);
+
+      const lineas = await lineasDeVenta(conn, id);
+      const items = [];
+      for (const [linea, cantidad] of porLinea) {
+        const l = lineas.find((x) => x.linea === linea);
+        if (!l) throw negocio(400, `La línea ${linea} no es de la venta #${id}`);
+        const disponible = l.cantidad - l.devuelta;
+        if (cantidad > disponible) {
+          throw negocio(
+            400,
+            `De ${l.producto_nombre ?? `producto ${l.producto_id}`} se pueden devolver como máximo ${disponible}`
+          );
+        }
+        const montoLinea = montoDevolucion(l, cantidad);
+        if (montoLinea < 0) {
+          throw negocio(400, `La línea de ${l.producto_nombre ?? `producto ${l.producto_id}`} tiene total negativo: no se puede devolver`);
+        }
+        items.push({ l, cantidad, monto: montoLinea });
+      }
+      const monto = items.reduce((a, x) => a + x.monto, 0);
+
+      // Plata: sale de la forma de pago elegida y del total de la venta.
+      if (metodo === "cuenta_corriente") {
+        if (!esCredito) throw negocio(400, "La venta no es a crédito: elija otra forma de pago");
+        const pendiente = Number(v.venta_total) - Number(v.entrega);
+        if (!Number.isFinite(pendiente) || monto > pendiente) {
+          throw negocio(
+            400,
+            `La venta debe Gs. ${miles(Math.max(0, pendiente || 0))} en cuenta corriente; no alcanza para descontar Gs. ${miles(monto)}`
+          );
+        }
+        const [filas] = await conn.query(`${CUENTA_CORRIENTE_SQL} FOR UPDATE`, [id]);
+        await descontarDeFilas(conn, filas, monto);
+        await conn.query(`UPDATE venta SET Total = Total - ? WHERE VentaId = ?`, [monto, id]);
+      } else {
+        const [rows] = await conn.query(`${PAGOS_ENVIO_SQL} FOR UPDATE`, [id]);
+        const filas = rows.filter((x) => Number(x.grupo) === GRUPO_POR_METODO[metodo]);
+        const hay = filas.reduce((a, x) => a + Number(x.monto), 0);
+        if (monto > hay) {
+          throw negocio(
+            400,
+            `La venta tiene Gs. ${miles(hay)} en ${NOMBRE_METODO[metodo]}; no alcanza para descontar Gs. ${miles(monto)}`
+          );
+        }
+        await descontarDeFilas(conn, filas, monto);
+        await conn.query(
+          `UPDATE venta SET Total = Total - ?, VentaEntrega = VentaEntrega - ? WHERE VentaId = ?`,
+          [monto, monto, id]
+        );
+        // Crédito: lo entregado al vender es el pago 1 de la cuenta corriente
+        // (Venta.registrarPagosEnCaja); baja igual para que los reportes de
+        // cobros no cuenten lo devuelto.
+        if (esCredito && monto > 0) {
+          await conn.query(
+            `UPDATE ventacreditopago
+                SET VentaCreditoPagoMonto = GREATEST(VentaCreditoPagoMonto - ?, 0)
+              WHERE VentaCreditoPagoId = 1
+                AND VentaCreditoId IN (SELECT VentaCreditoId FROM ventacredito WHERE VentaId = ?)`,
+            [monto, id]
+          );
+        }
+        // VentaTipo con la misma prioridad que la confirmación (CR > TR > PO > CO).
+        if (!esCredito) {
+          const quedan = sumarPorMetodo(rows);
+          quedan[metodo] -= monto;
+          const tipo = quedan.transferencia > 0 ? "TR" : quedan.pos > 0 ? "PO" : "CO";
+          await conn.query(`UPDATE venta SET VentaTipo = ? WHERE VentaId = ?`, [tipo, id]);
+        }
+      }
+
+      // Stock: vuelve al depósito de donde salió la venta.
+      for (const x of items) {
+        await reponerStock(conn, x.l.producto_id, x.l.unidad, x.cantidad, Number(v.almacen_id));
+      }
+
+      const usr = usuarioId == null ? null : String(usuarioId).trim() || null;
+      const [ins] = await conn.query(
+        `INSERT INTO venta_devolucion (venta_id, reparto_id, usuario_id, metodo, monto, almacen_id, observacion)
+         VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+        [id, r.id, usr, metodo, monto, Number(v.almacen_id), obs]
+      );
+      const devolucionId = Number(ins[0].id);
+      for (const x of items) {
+        await conn.query(
+          `INSERT INTO venta_devolucion_producto
+             (devolucion_id, venta_producto_id, producto_id, unidad, cantidad, monto)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [devolucionId, x.l.linea, x.l.producto_id, x.l.unidad, x.cantidad, x.monto]
+        );
+      }
+      return { devolucion_id: devolucionId, venta_id: id, monto, metodo };
     }),
 };
 
