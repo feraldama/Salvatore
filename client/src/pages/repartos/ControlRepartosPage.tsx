@@ -222,6 +222,17 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
       (v) => String(v.venta_id).includes(q) || (v.cliente ?? "").toLowerCase().includes(q),
     );
   }, [ventasTab, busqueda]);
+  // The same search over the other vehicles' pending sales (assigned by
+  // mistake to another vehicle), so they can be brought to this tab.
+  const enOtros = useMemo(() => {
+    const q = busqueda.trim().toLowerCase();
+    if (!q || !actual) return [];
+    return ventas.filter(
+      (v) =>
+        v.vehiculo_id !== actual.id &&
+        (String(v.venta_id).includes(q) || (v.cliente ?? "").toLowerCase().includes(q)),
+    );
+  }, [ventas, actual, busqueda]);
   const todas = visibles.length > 0 && visibles.every((v) => sel.has(v.venta_id));
 
   const grupos = useMemo(() => agruparVentas(visibles), [visibles]);
@@ -310,6 +321,30 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
       cargar(true);
     } catch (e) {
       Swal.fire("No se pudo pasar", msg(e, "Error al cambiar el vehículo"), "error");
+      cargar(true);
+    }
+  };
+
+  // A sale searched from this tab that was assigned to another vehicle by
+  // mistake: bring it here and leave it marked to go out on this trip.
+  const traer = async (v: VentaDisponible) => {
+    if (!actual) return;
+    const ok = await Swal.fire({
+      title: `¿Pasar la venta #${v.venta_id} a ${actual.chapa}?`,
+      text: `${v.cliente ?? "Sin cliente"} · hoy está en ${v.vehiculo_chapa}`,
+      icon: "question",
+      showCancelButton: true,
+      confirmButtonText: `Pasar a ${actual.chapa}`,
+      cancelButtonText: "Cancelar",
+    });
+    if (!ok.isConfirmed) return;
+    try {
+      const res = await updateEnvioVehiculo(v.venta_id, actual.id);
+      marcar([v.venta_id], true);
+      Swal.fire({ icon: "success", title: `Pasada a ${res.chapa}`, timer: 1500, showConfirmButton: false });
+    } catch (e) {
+      Swal.fire("No se pudo pasar", msg(e, "Error al cambiar el vehículo"), "error");
+    } finally {
       cargar(true);
     }
   };
@@ -585,7 +620,9 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
             Marque las ventas que salen en este viaje. Las que no marque quedan pendientes para el próximo.
           </p>
           {!grupos.length ? (
-            <p className="text-text-muted">Sin resultados.</p>
+            <p className="text-text-muted">
+              {enOtros.length && actual ? `Sin resultados en ${actual.chapa}.` : "Sin resultados."}
+            </p>
           ) : (
             <div className="space-y-3">
               {grupos.map((g) => {
@@ -617,6 +654,38 @@ function SalidaPorVehiculo({ puedeEditar }: { puedeEditar: boolean }) {
                 );
               })}
             </div>
+          )}
+
+          {enOtros.length > 0 && actual && (
+            <section className="mt-6">
+              <h3 className="text-lg font-semibold text-text mb-2">En otros vehículos</h3>
+              <div className="space-y-2">
+                {enOtros.map((v) => (
+                  <div
+                    key={v.venta_id}
+                    className="rounded-xl border-2 border-dashed border-border bg-surface p-3 flex flex-wrap items-center gap-3"
+                  >
+                    <div className="flex-1 min-w-40">
+                      <div className="text-lg font-semibold text-text">{v.cliente ?? "Sin cliente"}</div>
+                      <div className="text-sm text-text-muted">
+                        Venta #{v.venta_id} · {formatFecha(v.venta_fecha)} · Gs. {formatMiles(v.venta_total)} ·{" "}
+                        {formatMiles(v.cajas)} caja(s)
+                      </div>
+                      <div className="text-base font-medium text-warning-700">Está en {v.vehiculo_chapa}</div>
+                    </div>
+                    {puedeEditar && (
+                      <button
+                        type="button"
+                        onClick={() => traer(v)}
+                        className="h-14 px-4 rounded-xl border-2 border-brand-600 bg-surface text-base font-semibold text-brand-700 inline-flex items-center gap-2 cursor-pointer active:bg-surface-sunken"
+                      >
+                        <ArrowsRightLeftIcon className="h-6 w-6" /> Pasar a {actual.chapa}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
           )}
 
           <div className="fixed inset-x-0 bottom-0 z-10 border-t border-border bg-surface/95 p-3 backdrop-blur">
