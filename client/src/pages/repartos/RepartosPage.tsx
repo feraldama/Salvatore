@@ -34,6 +34,7 @@ import {
   METODOS_PAGO_ENVIO,
   type MontosPagoEnvio,
   type PagosEnvio,
+  type MontosCorreccionPago,
   REPARTO_ESTADO_BADGE,
   REPARTO_ESTADO_LABEL,
   type Reparto,
@@ -405,7 +406,9 @@ function DiferenciaCajas({ r }: { r: Reparto }) {
 
 // Corrección de la forma de pago de una venta de envío: el cajero redistribuye
 // lo cobrado (p. ej. el efectivo a cobrar al entregar terminó siendo
-// transferencia). El total no cambia; cada corrección queda registrada.
+// transferencia). En una venta a crédito, además, puede bajar la cuenta
+// corriente si el cliente terminó pagando al recibir: lo que baja pasa a las
+// formas de pago. Cada corrección queda registrada.
 export function CorregirCobroModal({
   repartoId,
   ventaId,
@@ -419,6 +422,7 @@ export function CorregirCobroModal({
 }) {
   const [pagos, setPagos] = useState<PagosEnvio | null>(null);
   const [montos, setMontos] = useState<MontosPagoEnvio>({ efectivo: 0, pos: 0, voucher: 0, transferencia: 0 });
+  const [cuentaCorriente, setCuentaCorriente] = useState(0);
   const [observacion, setObservacion] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -436,6 +440,7 @@ export function CorregirCobroModal({
         if (!vigente) return;
         setPagos(p);
         setMontos({ efectivo: p.efectivo, pos: p.pos, voucher: p.voucher, transferencia: p.transferencia });
+        setCuentaCorriente(p.cuenta_corriente);
       })
       .catch((e) => {
         if (!vigente) return;
@@ -448,17 +453,31 @@ export function CorregirCobroModal({
     };
   }, [repartoId, ventaId, onClose]);
 
-  const suma = METODOS_PAGO_ENVIO.reduce((a, m) => a + montos[m.key], 0);
-  const diferencia = pagos ? pagos.total - suma : 0;
+  // Saldo a crédito que se puede pasar a cobrado desde acá.
+  const conCredito = !!pagos && pagos.cuenta_corriente > 0;
+  const creditoEditable = conCredito && !pagos.cuenta_corriente_bloqueo;
+  const ccSubio = conCredito && cuentaCorriente > pagos.cuenta_corriente;
+  const suma = METODOS_PAGO_ENVIO.reduce((a, m) => a + montos[m.key], 0) + (conCredito ? cuentaCorriente : 0);
+  const totalVenta = pagos ? pagos.total + (conCredito ? pagos.cuenta_corriente : 0) : 0;
+  const diferencia = totalVenta - suma;
   const sinCambios =
-    !!pagos && METODOS_PAGO_ENVIO.every((m) => montos[m.key] === pagos[m.key]);
-  const sinPagos = !!pagos && pagos.total === 0;
+    !!pagos &&
+    METODOS_PAGO_ENVIO.every((m) => montos[m.key] === pagos[m.key]) &&
+    (!conCredito || cuentaCorriente === pagos.cuenta_corriente);
+  const sinPagos = !!pagos && pagos.total === 0 && !creditoEditable;
+  const invalido = diferencia !== 0 || sinCambios || ccSubio;
 
   const guardar = async () => {
-    if (!pagos || ventaId == null || diferencia !== 0 || sinCambios) return;
+    if (!pagos || ventaId == null || invalido) return;
     setSaving(true);
     try {
-      await corregirPagosEnvio(repartoId, ventaId, montos, observacion);
+      await corregirPagosEnvio(
+        repartoId,
+        ventaId,
+        montos,
+        observacion,
+        creditoEditable ? cuentaCorriente : undefined,
+      );
       Swal.fire({ icon: "success", title: "Forma de pago corregida", timer: 1500, showConfirmButton: false });
       onGuardado();
     } catch (e) {
@@ -468,10 +487,11 @@ export function CorregirCobroModal({
     }
   };
 
-  const resumen = (m: MontosPagoEnvio) =>
-    METODOS_PAGO_ENVIO.filter((x) => m[x.key] > 0)
-      .map((x) => `${x.label} ${formatMiles(m[x.key])}`)
-      .join(" · ") || "—";
+  const resumen = (m: MontosCorreccionPago) =>
+    [
+      ...METODOS_PAGO_ENVIO.filter((x) => m[x.key] > 0).map((x) => `${x.label} ${formatMiles(m[x.key])}`),
+      ...(m.cuenta_corriente !== undefined ? [`Cuenta corriente ${formatMiles(m.cuenta_corriente)}`] : []),
+    ].join(" · ") || "—";
 
   return (
     <Modal
@@ -484,7 +504,7 @@ export function CorregirCobroModal({
           <Button variant="outline" onClick={onClose}>
             Cancelar
           </Button>
-          <Button onClick={guardar} disabled={!pagos || sinPagos || diferencia !== 0 || sinCambios || saving}>
+          <Button onClick={guardar} disabled={!pagos || sinPagos || invalido || saving}>
             {saving ? "Guardando..." : "Guardar"}
           </Button>
         </>
@@ -494,13 +514,17 @@ export function CorregirCobroModal({
         <LoadingState fullPage={false} />
       ) : sinPagos ? (
         <p className="text-sm text-text-muted">
-          Esta venta no tiene pagos de envío registrados (por ejemplo, quedó toda a crédito).
+          {pagos.cuenta_corriente_bloqueo
+            ? `Esta venta quedó toda a crédito (Gs. ${formatMiles(pagos.cuenta_corriente)}). ${pagos.cuenta_corriente_bloqueo}.`
+            : "Esta venta no tiene pagos de envío registrados."}
         </p>
       ) : (
         <div className="space-y-4">
           <p className="text-sm text-text-muted">
             Reparta lo cobrado según cómo pagó realmente el cliente. El total debe seguir siendo{" "}
-            <b className="text-text">Gs. {formatMiles(pagos.total)}</b>.
+            <b className="text-text">Gs. {formatMiles(totalVenta)}</b>.
+            {creditoEditable &&
+              " Si el cliente pagó lo que iba a crédito, baje la cuenta corriente y cargue cómo pagó."}
           </p>
           <div className="grid grid-cols-2 gap-3">
             {METODOS_PAGO_ENVIO.map((m) => (
@@ -521,7 +545,32 @@ export function CorregirCobroModal({
                 />
               </div>
             ))}
+            {conCredito && (
+              <div>
+                <label className={labelCls} htmlFor="pago-cc">
+                  Cuenta corriente (crédito)
+                </label>
+                <input
+                  id="pago-cc"
+                  type="text"
+                  inputMode="numeric"
+                  className={`${inputCls} text-right`}
+                  value={cuentaCorriente ? formatMiles(cuentaCorriente) : ""}
+                  placeholder="0"
+                  disabled={!creditoEditable}
+                  onChange={(e) => setCuentaCorriente(Number(e.target.value.replace(/\D/g, "")))}
+                />
+              </div>
+            )}
           </div>
+          {pagos.cuenta_corriente_bloqueo && (
+            <p className="text-xs text-text-muted">{pagos.cuenta_corriente_bloqueo}.</p>
+          )}
+          {ccSubio && (
+            <p className="text-sm text-danger-700">
+              La cuenta corriente no puede pasar de Gs. {formatMiles(pagos.cuenta_corriente)}.
+            </p>
+          )}
           <div
             className={`text-sm font-medium ${diferencia === 0 ? "text-success-700" : "text-danger-700"}`}
           >

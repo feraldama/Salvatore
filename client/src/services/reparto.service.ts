@@ -282,18 +282,26 @@ export const METODOS_PAGO_ENVIO: { key: MetodoPagoEnvio; label: string }[] = [
 
 export type MontosPagoEnvio = Record<MetodoPagoEnvio, number>;
 
+// cuenta_corriente is only present when the correction changed the credit balance.
+export type MontosCorreccionPago = MontosPagoEnvio & { cuenta_corriente?: number };
+
 export interface CorreccionPagoEnvio {
   id: number;
   usuario_id: string | null;
   corregido_en: string;
-  antes: MontosPagoEnvio;
-  despues: MontosPagoEnvio;
+  antes: MontosCorreccionPago;
+  despues: MontosCorreccionPago;
   observacion: string | null;
 }
 
 export interface PagosEnvio extends MontosPagoEnvio {
   venta_id: number;
   total: number;
+  es_credito: boolean;
+  // Credit balance still owed (Total - VentaEntrega) when the sale is CR.
+  cuenta_corriente: number;
+  // Why the credit cannot be turned into paid here (null when it can).
+  cuenta_corriente_bloqueo: string | null;
   correcciones: CorreccionPagoEnvio[];
 }
 
@@ -311,9 +319,14 @@ export const corregirPagosEnvio = async (
   ventaId: number,
   montos: MontosPagoEnvio,
   observacion: string,
+  cuentaCorriente?: number,
 ) => {
   try {
-    await api.put(`/repartos/${id}/ventas/${ventaId}/pagos`, { ...montos, observacion });
+    await api.put(`/repartos/${id}/ventas/${ventaId}/pagos`, {
+      ...montos,
+      ...(cuentaCorriente === undefined ? {} : { cuenta_corriente: cuentaCorriente }),
+      observacion,
+    });
   } catch (error) {
     throw fail(error, "Error al corregir la forma de pago");
   }

@@ -227,13 +227,49 @@ const NOMBRE_METODO = {
 
 // Fila informativa de la parte a crédito de un envío (Venta.registrarPagosEnCaja, grupo 11).
 const CUENTA_CORRIENTE_SQL = `
-  SELECT RegistroDiarioCajaId AS rdc_id, RegistroDiarioCajaMonto AS monto
+  SELECT RegistroDiarioCajaId AS rdc_id, RegistroDiarioCajaMonto AS monto,
+         CajaId AS caja_id, RegistroDiarioCajaFecha AS fecha, UsuarioId AS usuario_id
     FROM registrodiariocaja
    WHERE TipoGastoId = 2
      AND TipoGastoGrupoId = 11
      AND RegistroDiarioCajaDetalle LIKE 'Venta Cuenta Corriente%'
      AND CAST(substring(RegistroDiarioCajaDetalle from 'N°:\\s*([0-9]+)') AS INTEGER) = ?
    ORDER BY RegistroDiarioCajaId`;
+
+// Parte a crédito de una venta de envío y si se puede pasar a cobrada desde la
+// corrección de cobro. Solo mientras la deuda sea exactamente la que quedó al
+// vender (fila del grupo 11) y no haya cobros de crédito posteriores
+// (ventacreditopago > 1): esos ya movieron la caja por otro lado.
+// Las dos condiciones hacen falta: un cobro sobre una venta 100% a crédito
+// queda como pago 1 (no > 1), pero sube VentaEntrega sin bajar el grupo 11,
+// así que lo detecta la de "no coincide".
+async function creditoDeVenta(q, ventaId, { lock = false } = {}) {
+  const [ven] = await q.query(
+    `SELECT VentaTipo AS venta_tipo, Total AS venta_total, VentaEntrega AS entrega
+       FROM venta WHERE VentaId = ?${lock ? " FOR UPDATE" : ""}`,
+    [ventaId]
+  );
+  const v = ven[0] || {};
+  const esCredito = v.venta_tipo === "CR";
+  const pendiente = esCredito ? Math.max(0, Number(v.venta_total) - Number(v.entrega)) : 0;
+  const [filas] = await q.query(`${CUENTA_CORRIENTE_SQL}${lock ? " FOR UPDATE" : ""}`, [ventaId]);
+  let bloqueo = null;
+  if (pendiente > 0) {
+    const [cobros] = await q.query(
+      `SELECT COUNT(*)::int AS n FROM ventacreditopago
+        WHERE VentaCreditoPagoId > 1
+          AND VentaCreditoId IN (SELECT VentaCreditoId FROM ventacredito WHERE VentaId = ?)`,
+      [ventaId]
+    );
+    const enFilas = filas.reduce((a, f) => a + Number(f.monto), 0);
+    if (cobros[0].n > 0) {
+      bloqueo = "La venta ya tiene cobros de crédito: el saldo se cobra desde Cobro de Créditos";
+    } else if (enFilas !== pendiente) {
+      bloqueo = "El saldo a crédito de la venta no coincide con su registro en caja: se cobra desde Cobro de Créditos";
+    }
+  }
+  return { esCredito, pendiente, entrega: Number(v.entrega), filas, bloqueo };
+}
 
 // Líneas de la venta con lo ya devuelto de cada una.
 async function lineasDeVenta(q, ventaId) {
@@ -1130,12 +1166,21 @@ const Reparto = {
     const id = await validarVentaDelReparto(pe, repartoId, ventaId);
     const [rows] = await pe.query(PAGOS_ENVIO_SQL, [id]);
     const montos = sumarPorMetodo(rows);
+    const credito = await creditoDeVenta(pe, id);
     const [correcciones] = await pe.query(
       `SELECT id, TRIM(usuario_id) AS usuario_id, corregido_en, antes, despues, observacion
          FROM venta_pago_correccion WHERE venta_id = ? ORDER BY id`,
       [id]
     );
-    return { venta_id: id, ...montos, total: totalDe(montos), correcciones };
+    return {
+      venta_id: id,
+      ...montos,
+      total: totalDe(montos),
+      es_credito: credito.esCredito,
+      cuenta_corriente: credito.pendiente,
+      cuenta_corriente_bloqueo: credito.bloqueo,
+      correcciones,
+    };
   },
 
   // El cajero redistribuye lo cobrado de una venta de envío entre efectivo,
@@ -1144,6 +1189,10 @@ const Reparto = {
   // movimientos de caja de la venta en su lugar (misma caja, fecha y usuario
   // de origen, aunque esa caja ya esté cerrada: los grupos 7-10 no cuentan en
   // el arqueo del cajero) y queda registro en venta_pago_correccion.
+  // Una venta a crédito puede además pasar a cobrada (toda o en parte) si el
+  // cliente terminó pagando al recibir: data.cuenta_corriente es el saldo que
+  // queda (solo puede bajar); lo que baja pasa a las formas de pago, sube
+  // VentaEntrega y, si no queda saldo, la venta deja de ser CR.
   corregirPagosEnvio: async (empresaId, repartoId, ventaId, usuarioId, data = {}) =>
     enTransaccion(async (conn) => {
       const nuevos = montosVacios();
@@ -1154,28 +1203,54 @@ const Reparto = {
         if (!Number.isSafeInteger(n) || n < 0) throw negocio(400, `Monto de ${m} inválido`);
         nuevos[m] = n;
       }
+      let ccPedida = null;
+      if (data.cuenta_corriente !== undefined && data.cuenta_corriente !== null && data.cuenta_corriente !== "") {
+        ccPedida = Number(data.cuenta_corriente);
+        if (!Number.isSafeInteger(ccPedida) || ccPedida < 0) {
+          throw negocio(400, "Monto de cuenta corriente inválido");
+        }
+      }
 
       await lockReparto(conn, empresaId, repartoId, ["ARMADO", "EN_RUTA", "RECIBIDO"]);
       const id = await validarVentaDelReparto(conn, repartoId, ventaId, { lock: true });
-      const [ven] = await conn.query(
-        `SELECT VentaTipo AS venta_tipo FROM venta WHERE VentaId = ? FOR UPDATE`,
-        [id]
-      );
-      const esCredito = ven[0]?.venta_tipo === "CR";
+      const credito = await creditoDeVenta(conn, id, { lock: true });
+      const ccAntes = credito.pendiente;
+      const ccDespues = ccPedida ?? ccAntes;
+      if (ccDespues > ccAntes) {
+        throw negocio(
+          400,
+          `El saldo a crédito no puede subir: la venta debe Gs. ${miles(ccAntes)} en cuenta corriente`
+        );
+      }
+      const pasaACobrado = ccAntes - ccDespues;
+      if (pasaACobrado > 0 && credito.bloqueo) throw negocio(409, credito.bloqueo);
+      // Deja de ser crédito solo si esta corrección cancela todo el saldo.
+      const esCredito = pasaACobrado > 0 ? ccDespues > 0 : credito.esCredito;
 
       const [rows] = await conn.query(`${PAGOS_ENVIO_SQL} FOR UPDATE`, [id]);
-      if (!rows.length) {
+      if (!rows.length && !(ccAntes > 0 && !credito.bloqueo)) {
         throw negocio(409, `La venta #${id} no tiene pagos de envío para corregir`);
       }
       const antes = sumarPorMetodo(rows);
-      const total = totalDe(antes);
+      const cobrado = totalDe(antes);
+      // Lo que pasa a cobrado se suma a lo entregado: los movimientos de caja
+      // tienen que coincidir con lo entregado de la venta antes de tocarlos.
+      if (pasaACobrado > 0 && cobrado !== credito.entrega) {
+        throw negocio(
+          409,
+          "Lo cobrado en caja no coincide con lo entregado de la venta: el saldo se cobra desde Cobro de Créditos"
+        );
+      }
+      const total = cobrado + pasaACobrado;
       if (totalDe(nuevos) !== total) {
         throw negocio(
           400,
-          `La suma de las formas de pago debe ser Gs. ${miles(total)} (lo cobrado en la venta)`
+          pasaACobrado > 0
+            ? `La suma de las formas de pago debe ser Gs. ${miles(total)} (lo cobrado más lo que deja de ser crédito)`
+            : `La suma de las formas de pago debe ser Gs. ${miles(total)} (lo cobrado en la venta)`
         );
       }
-      if (METODOS.every((m) => nuevos[m] === antes[m])) {
+      if (pasaACobrado === 0 && METODOS.every((m) => nuevos[m] === antes[m])) {
         throw negocio(400, "No hay cambios en la forma de pago");
       }
 
@@ -1192,7 +1267,9 @@ const Reparto = {
       for (const m of destinos) {
         if (!asignados.has(m) && libres.length) asignados.set(m, libres.shift());
       }
-      const origen = rows[0];
+      // Movimientos nuevos: caja, fecha y usuario del cobro original o, si la
+      // venta quedó toda a crédito, de su fila de cuenta corriente.
+      const origen = rows[0] || credito.filas[0];
       for (const m of destinos) {
         const fila = asignados.get(m);
         const detalle = detallePago(m, id, esCredito);
@@ -1217,20 +1294,72 @@ const Reparto = {
         await conn.query(`DELETE FROM registrodiariocaja WHERE RegistroDiarioCajaId = ?`, [r.rdc_id]);
       }
 
+      // Crédito que pasa a cobrado: baja la fila de cuenta corriente (grupo 11),
+      // sube lo entregado y se ajusta el crédito (Venta.registrarPagosEnCaja):
+      // sin saldo se borra; con saldo, el pago 1 es lo entregado.
+      if (pasaACobrado > 0) {
+        await descontarDeFilas(conn, credito.filas, pasaACobrado);
+        await conn.query(`UPDATE venta SET VentaEntrega = VentaEntrega + ? WHERE VentaId = ?`, [
+          pasaACobrado,
+          id,
+        ]);
+        const [vc] = await conn.query(
+          `SELECT VentaCreditoId AS vc_id FROM ventacredito WHERE VentaId = ? ORDER BY VentaCreditoId FOR UPDATE`,
+          [id]
+        );
+        const vcIds = vc.map((x) => x.vc_id);
+        if (!esCredito) {
+          if (vcIds.length) {
+            await conn.query(`DELETE FROM ventacreditopago WHERE VentaCreditoId = ANY(?::int[])`, [vcIds]);
+            await conn.query(`DELETE FROM ventacredito WHERE VentaCreditoId = ANY(?::int[])`, [vcIds]);
+          }
+        } else {
+          const entrega = total;
+          let vcId = vcIds[0];
+          if (vcId == null) {
+            const [ins] = await conn.query(
+              `INSERT INTO ventacredito (VentaId, VentaCreditoPagoCant) VALUES (?, 1)`,
+              [id]
+            );
+            vcId = ins.insertId;
+          }
+          const [upd] = await conn.query(
+            `UPDATE ventacreditopago SET VentaCreditoPagoMonto = ?
+              WHERE VentaCreditoId = ? AND VentaCreditoPagoId = 1`,
+            [entrega, vcId]
+          );
+          if (!upd.affectedRows) {
+            await conn.query(
+              `INSERT INTO ventacreditopago (
+                 VentaCreditoId, VentaCreditoPagoId, VentaCreditoPagoFecha, VentaCreditoPagoMonto
+               ) VALUES (?, 1, ?, ?)`,
+              [vcId, origen.fecha, entrega]
+            );
+            await conn.query(
+              `UPDATE ventacredito SET VentaCreditoPagoCant = 1 WHERE VentaCreditoId = ?`,
+              [vcId]
+            );
+          }
+        }
+      }
+
       // VentaTipo con la misma prioridad que la confirmación (CR > TR > PO > CO).
       if (!esCredito) {
         const tipo = nuevos.transferencia > 0 ? "TR" : nuevos.pos > 0 ? "PO" : "CO";
         await conn.query(`UPDATE venta SET VentaTipo = ? WHERE VentaId = ?`, [tipo, id]);
       }
 
+      // El historial guarda el saldo a crédito solo cuando cambió.
+      const antesLog = pasaACobrado > 0 ? { ...antes, cuenta_corriente: ccAntes } : antes;
+      const despuesLog = pasaACobrado > 0 ? { ...nuevos, cuenta_corriente: ccDespues } : nuevos;
       const usr = usuarioId == null ? null : String(usuarioId).trim() || null;
       const obs = typeof data.observacion === "string" ? data.observacion.trim() || null : null;
       await conn.query(
         `INSERT INTO venta_pago_correccion (venta_id, reparto_id, usuario_id, antes, despues, observacion)
          VALUES (?, ?, ?, ?::jsonb, ?::jsonb, ?)`,
-        [id, Number(repartoId), usr, JSON.stringify(antes), JSON.stringify(nuevos), obs]
+        [id, Number(repartoId), usr, JSON.stringify(antesLog), JSON.stringify(despuesLog), obs]
       );
-      return { venta_id: id, ...nuevos, total };
+      return { venta_id: id, ...nuevos, total, cuenta_corriente: ccDespues };
     }),
 
   // Líneas de la venta (con lo ya devuelto), forma de pago y devoluciones

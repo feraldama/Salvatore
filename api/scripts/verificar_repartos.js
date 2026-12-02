@@ -747,6 +747,143 @@ const db = require("../config/db");
       assert.strictEqual((await q("SELECT COUNT(*)::int AS n FROM venta_pago_correccion WHERE venta_id=?", [ven1]))[0].n, 3);
     });
 
+    // Venta a crédito que el cliente terminó pagando al recibir: la cuenta
+    // corriente baja y lo que baja pasa a las formas de pago.
+    const mkCredito = async (ventaId, total, entrega) => {
+      await q("UPDATE venta SET VentaTipo='CR', Total=?, VentaEntrega=? WHERE VentaId=?", [total, entrega, ventaId]);
+      const vc = (await q(
+        "INSERT INTO ventacredito (VentaId, VentaCreditoPagoCant) VALUES (?, ?) RETURNING VentaCreditoId AS id",
+        [ventaId, entrega > 0 ? 1 : 0]
+      ))[0].id;
+      if (entrega > 0) {
+        await q(
+          "INSERT INTO ventacreditopago (VentaCreditoId, VentaCreditoPagoId, VentaCreditoPagoFecha, VentaCreditoPagoMonto) VALUES (?, 1, '2026-01-15', ?)",
+          [vc, entrega]
+        );
+        await mkPago(ventaId, 7, `Venta Crédito N°: ${ventaId} (ENVÍO)`, entrega);
+      }
+      await mkPago(ventaId, 11, `Venta Cuenta Corriente N°: ${ventaId} (ENVÍO)`, total - entrega);
+      return vc;
+    };
+    const ventaDe = async (ventaId) =>
+      (await q("SELECT VentaTipo AS t, Total::bigint AS tot, VentaEntrega::bigint AS ent FROM venta WHERE VentaId=?", [ventaId]))[0];
+    const creditoDe = (ventaId) =>
+      q(
+        `SELECT vcp.VentaCreditoPagoId AS pago, vcp.VentaCreditoPagoMonto::bigint AS monto
+           FROM ventacredito vc LEFT JOIN ventacreditopago vcp ON vcp.VentaCreditoId = vc.VentaCreditoId
+          WHERE vc.VentaId = ? ORDER BY vcp.VentaCreditoPagoId`,
+        [ventaId]
+      );
+    const r7 = await R.create(EMP, { vehiculo_id: v1 }, "admin");
+    const venCr = await mkVenta([[pA, 1, "C"]]);
+    const venCrTodo = await mkVenta([[pB, 1, "C"]]);
+    const venCrCobrada = await mkVenta([[pC, 1, "C"]]);
+    await R.asignarVentas(EMP, r7, [venCr, venCrTodo, venCrCobrada]);
+    await mkCredito(venCr, 300000, 100000);
+    await mkCredito(venCrTodo, 80000, 0);
+    const vcCobrada = await mkCredito(venCrCobrada, 90000, 0);
+
+    await t("crédito a cobrado: muestra el saldo a crédito de la venta", async () => {
+      const p = await R.getPagosEnvio(EMP, r7, venCr);
+      assert.deepStrictEqual(
+        [p.efectivo, p.total, p.es_credito, p.cuenta_corriente, p.cuenta_corriente_bloqueo],
+        [100000, 100000, true, 200000, null]
+      );
+      const p1 = await R.getPagosEnvio(EMP, rid, ven1);
+      assert.deepStrictEqual([p1.es_credito, p1.cuenta_corriente], [true, 0], "venta CR sin saldo");
+    });
+    await t("crédito a cobrado: validaciones", async () => {
+      await expectErr(R.corregirPagosEnvio(EMP, r7, venCr, "caj", { efectivo: 100000, cuenta_corriente: 250000 }), 400, /no puede subir/);
+      await expectErr(R.corregirPagosEnvio(EMP, r7, venCr, "caj", { efectivo: 100000, cuenta_corriente: -1 }), 400, /inválido/);
+      await expectErr(R.corregirPagosEnvio(EMP, r7, venCr, "caj", { efectivo: 100000, transferencia: 100000, cuenta_corriente: 50000 }), 400, /250\.000/);
+      assert.deepStrictEqual(await ventaDe(venCr), { t: "CR", tot: 300000, ent: 100000 }, "las validaciones no deben tocar la venta");
+    });
+    await t("crédito a cobrado: pago parcial baja la cuenta corriente y sigue CR", async () => {
+      const r = await R.corregirPagosEnvio(EMP, r7, venCr, "caj4", {
+        efectivo: 100000, transferencia: 150000, cuenta_corriente: 50000, observacion: "entregó 150 mil",
+      });
+      assert.deepStrictEqual([r.total, r.cuenta_corriente], [250000, 50000]);
+      assert.deepStrictEqual(
+        (await pagosDe(venCr)).map((x) => [x.grupo, x.monto, x.detalle]),
+        [
+          [7, 100000, `Venta Crédito N°: ${venCr} (ENVÍO)`],
+          [11, 50000, `Venta Cuenta Corriente N°: ${venCr} (ENVÍO)`],
+          [10, 150000, `Venta Transferencia N°: ${venCr} (ENVÍO)`],
+        ]
+      );
+      assert.deepStrictEqual(await ventaDe(venCr), { t: "CR", tot: 300000, ent: 250000 });
+      assert.deepStrictEqual(await creditoDe(venCr), [{ pago: 1, monto: 250000 }]);
+      const p = await R.getPagosEnvio(EMP, r7, venCr);
+      assert.deepStrictEqual([p.total, p.cuenta_corriente], [250000, 50000]);
+      const c = p.correcciones.at(-1);
+      assert.deepStrictEqual(c.antes, { efectivo: 100000, pos: 0, voucher: 0, transferencia: 0, cuenta_corriente: 200000 });
+      assert.deepStrictEqual(c.despues, { efectivo: 100000, pos: 0, voucher: 0, transferencia: 150000, cuenta_corriente: 50000 });
+    });
+    await t("crédito a cobrado: sin saldo la venta deja de ser CR y se borra el crédito", async () => {
+      await R.corregirPagosEnvio(EMP, r7, venCr, "caj5", { efectivo: 150000, transferencia: 150000, cuenta_corriente: 0 });
+      assert.deepStrictEqual(
+        (await pagosDe(venCr)).map((x) => [x.grupo, x.monto, x.detalle]),
+        [
+          [7, 150000, `Venta N°: ${venCr} (ENVÍO)`],
+          [10, 150000, `Venta Transferencia N°: ${venCr} (ENVÍO)`],
+        ]
+      );
+      assert.deepStrictEqual(await ventaDe(venCr), { t: "TR", tot: 300000, ent: 300000 });
+      assert.deepStrictEqual(await creditoDe(venCr), []);
+      const p = await R.getPagosEnvio(EMP, r7, venCr);
+      assert.deepStrictEqual([p.es_credito, p.cuenta_corriente, p.total], [false, 0, 300000]);
+    });
+    await t("crédito a cobrado: venta toda a crédito pasa a efectivo en la caja de su cuenta corriente", async () => {
+      const p = await R.getPagosEnvio(EMP, r7, venCrTodo);
+      assert.deepStrictEqual([p.total, p.cuenta_corriente, p.cuenta_corriente_bloqueo], [0, 80000, null]);
+      await R.corregirPagosEnvio(EMP, r7, venCrTodo, "caj6", { efectivo: 80000, cuenta_corriente: 0 });
+      const rows = await pagosDe(venCrTodo);
+      assert.deepStrictEqual(rows.map((x) => [x.grupo, x.monto, x.detalle]), [[7, 80000, `Venta N°: ${venCrTodo} (ENVÍO)`]]);
+      assert(rows.every((x) => x.caja === caja && x.fecha.startsWith("2026-01-15") && x.usuario === usrCaja.trim()));
+      assert.deepStrictEqual(await ventaDe(venCrTodo), { t: "CO", tot: 80000, ent: 80000 });
+      assert.deepStrictEqual(await creditoDe(venCrTodo), []);
+    });
+    await t("crédito a cobrado: pago parcial de una venta toda a crédito crea el pago 1", async () => {
+      const ven = await mkVenta([[pA, 1, "C"]]);
+      await R.asignarVentas(EMP, r7, [ven]);
+      await mkCredito(ven, 60000, 0);
+      await R.corregirPagosEnvio(EMP, r7, ven, "caj7", { pos: 20000, cuenta_corriente: 40000 });
+      assert.deepStrictEqual(
+        (await pagosDe(ven)).map((x) => [x.grupo, x.monto, x.detalle]),
+        [
+          [11, 40000, `Venta Cuenta Corriente N°: ${ven} (ENVÍO)`],
+          [8, 20000, `Venta POS N°: ${ven} (ENVÍO)`],
+        ]
+      );
+      assert.deepStrictEqual(await ventaDe(ven), { t: "CR", tot: 60000, ent: 20000 });
+      assert.deepStrictEqual(await creditoDe(ven), [{ pago: 1, monto: 20000 }]);
+      const cant = (await q("SELECT VentaCreditoPagoCant AS n FROM ventacredito WHERE VentaId=?", [ven]))[0].n;
+      assert.strictEqual(Number(cant), 1);
+    });
+    await t("crédito a cobrado: bloqueado si lo cobrado en caja no coincide con lo entregado", async () => {
+      const ven = await mkVenta([[pB, 1, "C"]]);
+      await R.asignarVentas(EMP, r7, [ven]);
+      await mkCredito(ven, 50000, 10000);
+      await mkPago(ven, 7, `Venta Crédito N°: ${ven} (ENVÍO)`, 5000); // caja con 15.000 y entrega 10.000
+      await expectErr(R.corregirPagosEnvio(EMP, r7, ven, "caj", { efectivo: 55000, cuenta_corriente: 0 }), 409, /no coincide con lo entregado/);
+      assert.deepStrictEqual(await ventaDe(ven), { t: "CR", tot: 50000, ent: 10000 });
+    });
+    await t("crédito a cobrado: bloqueado si ya hubo cobros de crédito o el saldo no coincide con caja", async () => {
+      await q(
+        "INSERT INTO ventacreditopago (VentaCreditoId, VentaCreditoPagoId, VentaCreditoPagoFecha, VentaCreditoPagoMonto) VALUES (?, 2, '2026-01-16', 10000)",
+        [vcCobrada]
+      );
+      await q("UPDATE venta SET VentaEntrega = 10000 WHERE VentaId=?", [venCrCobrada]);
+      const p = await R.getPagosEnvio(EMP, r7, venCrCobrada);
+      assert.strictEqual(p.cuenta_corriente, 80000);
+      assert.match(p.cuenta_corriente_bloqueo, /cobros de crédito/);
+      await expectErr(R.corregirPagosEnvio(EMP, r7, venCrCobrada, "caj", { efectivo: 80000, cuenta_corriente: 0 }), 409, /cobros de crédito/);
+      await q("DELETE FROM ventacreditopago WHERE VentaCreditoId=? AND VentaCreditoPagoId=2", [vcCobrada]);
+      assert.match((await R.getPagosEnvio(EMP, r7, venCrCobrada)).cuenta_corriente_bloqueo, /no coincide/);
+      await expectErr(R.corregirPagosEnvio(EMP, r7, venCrCobrada, "caj", { efectivo: 80000, cuenta_corriente: 0 }), 409, /no coincide/);
+      assert.deepStrictEqual(await ventaDe(venCrCobrada), { t: "CR", tot: 90000, ent: 10000 });
+    });
+
     console.log("Permisos de la API (/api/repartos)");
     const permisosOriginal = PerfilMenu.getPermisosByUsuarioId;
     const PERMISOS = {
